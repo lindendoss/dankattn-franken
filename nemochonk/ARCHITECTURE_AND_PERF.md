@@ -1,0 +1,318 @@
+# Mistral 5 Nano Preview on DankAttn
+
+NemoChonk 95B-A7B uses 72 sublayers grouped into 40 mixer blocks. The trunk has
+width 3,072, three residual streams, untied input and output matrices and a
+262,144-entry Tekken v15 vocabulary. The architectural context limit is 1,048,576
+tokens. The usable server capacity depends on the pack and available memory.
+
+## Execution order
+
+Each mixer reads a sigmoid-weighted sum of the streams. Keep the streams,
+gates and weighted sum in FP32 through RMSNorm. Round the normalized
+inputs to BF16 for the mixer and shortcut. A write retains a fraction
+`1 − 0.1 sigmoid(−retention)` of each stream and adds the update scaled by
+`2 sigmoid(write)`. Keep the updated streams in FP32. The routed shortcut
+reads the streams before the mixer writes. The shared expert reads them after.
+
+| Component | Shape and state |
+| --- | --- |
+| 32 Gated DeltaProduct mixers | 24 heads, 128 key and 64 value channels, causal four-tap convolution. Decay the FP32 state once per token, apply three Householder updates, then read it. |
+| 8 sparse MQA mixers | 16 query heads of width 256, one KV head, no positional encoding. Four 128-wide index heads retain up to 2,048 causal keys. The trunk KV cache uses FP8 with power-of-two scales per 128 elements. |
+| 28 MoE blocks | Select 10 of 512 experts using biased sigmoid scores. Normalize the selected unbiased scores and multiply by 3.16. Route through width 768, normalize before projecting back and add the shared expert. Expert hidden width is 4,096. |
+| 4 dense FFNs | Hidden width 12,288. Dense, routed and shared FFNs all use squared ReLU after a 16-scaled tanh clamp. Eight other blocks omit the FFN. |
+
+The native v1 pack keeps routed expert weights in checkpoint MXFP4 with the even
+element in the low nibble. MQA, index query, dense, shared and MTP input
+projections use MXFP8 with groups of 32. GDP, embeddings, output, latent
+projections and the vision tower retain BF16 weights. Router scores and final
+logits use FP32.
+
+MXFP4 and MXFP8 projections keep FP32 accumulator outputs. The activation
+clamp and square run in FP32 before a single quantization to MXFP8. BF16
+projections back to the residual width and down to the routed latent width
+also retain FP32 results. The GDP internal projections remain BF16-rounded.
+The extra residual storage is 36 MiB at 2,048 rows, independent of context
+capacity. These arithmetic changes can change generated tokens. The pack
+format, checkpoint weights and reference fixtures are unchanged.
+
+## Standalone Prime packs
+
+Run these commands from the repository root with the server environment installed.
+The destination must be new and have space for a complete pack.
+
+```sh
+.venv/bin/python server/nemochonk_pack.py /Volumes/StudioSSD/models/nemochonk-pack --prime /Volumes/StudioSSD/models/nemochonk-pack-prime
+.venv/bin/python nemochonk/convert/verify_pack.py --pack /Volumes/StudioSSD/models/nemochonk-pack-prime
+```
+
+The repacker checks the source hashes, writes new trunk shards of up to 4 GiB
+and publishes the directory after checking the binary tables. It preserves the
+tokenizer, parameters, license when present, and existing MTP and vision shards.
+It drops optional GDP and draft-head experiment overlays. Use `--pack DIR` on
+either version to check tensor layouts, shard SHA-256 digests and tokenizer and
+parameter hashes without PyTorch or a source checkpoint. The separate two-block
+checkpoint comparison still uses `--src`, `--out` and `--ref`.
+
+Prime v2 declares `"requires": ["gdp_w8a16", "lmhead_w8a16", "latent_w8a16"]`
+(Prime v1 packs with `["gdp_w8a16"]` or `["gdp_w8a16", "lmhead_w8a16"]` remain
+supported and can be upgraded with `--prime`). The 32 GDP blocks (`bNN.gdp.wqkv`,
+`bNN.gdp.wo_gate`, `bNN.gdp.wo`), `output.weight` and the 28 trunk MoE latent
+pairs (`bNN.moe.down_proj`, `bNN.moe.up_proj`) all use symmetric signed int8
+codes with one FP16 scale per 64 inputs. Compared with Prime v1, quantizing
+`output.weight` and the MoE latent projections saves another 908 MB (780 MB +
+128 MB) on disk and in GPU wired memory (~68.58 GB total, 6.74 GB smaller than
+Day-0). Any auxiliary mm2 FP16 copies also disappear. Quantization can change
+logits and generated tokens.
+
+When `output.weight` is W8A16 and no separate Q4 draft-head overlay is selected,
+MTP automatically shares the W8A16 target head for both full-vocabulary and
+indexed shortlist (`DANKATTN_NC_MTP_LMHEAD=16k|32k|64k`) drafting without an
+extra overlay shard.
+
+Leave `DANKATTN_NC_GDP_QUANT` unset for automatic selection. Day-0 uses BF16
+and Prime uses W8. On Day-0, `0` or `bf16` forces BF16, `1` or `auto` selects
+an installed GDP overlay, and `w8` or `mxfp8` requires that overlay format.
+Prime accepts `1`, `auto` and `w8`. It rejects `0`, `bf16` and `mxfp8` because
+those weights are absent.
+
+The server launcher defaults to `DANKATTN_NC_MTP_LMHEAD=32k`. This scores
+the first 32,768 vocabulary IDs plus prompt and committed IDs. Prime v2
+shares the W8A16 target head. Day-0 uses BF16. Target verification always
+uses the full vocabulary. Set the variable to `0` for full-vocabulary
+drafting, the standalone engine default.
+
+### Prime v2 speculation sweep
+
+On Mac Studio at `020df54` (128 generated tokens, `CAP=8192`), switching
+from 64k to 32k cut draft time from about 100 ms to 85 ms. The 16k shortlist
+lost 3–5% on all three prompts. Decode rates below are in tokens/s.
+
+| Prompt | 64k, margin 3 | 32k, margin 3 | 32k, margin 0 |
+| --- | ---: | ---: | ---: |
+| `nc_coding` | 162.38 | 163.18 | 166.05 |
+| `nc_reasoning` | 175.98 | 177.62 | 178.39 |
+| `nc_roleplay` | 157.68 | 156.99 | 157.45 |
+
+At margin 3, joint survival through draft four was 0–11%, below the
+estimated 25% break-even point. Disabling the gate improved all three
+32k runs. The earlier adaptive controller gained about 2.6% on coding
+and roleplay but lost 3.7% on reasoning. Adaptive mode remains opt-in.
+
+## Experimental shortcut overlap
+
+Set `DANKATTN_NC_OVERLAP=1` before launch to overlap the routed MoE branch
+with both GDP and DSA mixers on Metal 4. The default is serial. During decode
+and target verification (1–16 rows), all 28 MoE blocks (20 GDP + 8 DSA) overlap
+their routed branch with mixer work; GDP blocks follow the schedule below.
+During prefill, the same flag groups independent GDP projections, sparse Q/K/V
+projections, router and latent projections, and the routed output and shared W1.
+Per-op profiling retains serial barriers. Use ordinary unprofiled runs
+to measure throughput.
+
+Both schedules read the three residual streams once per MoE block input.
+Prefill packs the mixer and shortcut operands together. The router and
+latent projection share the packed shortcut. Once the mixer finishes,
+its scratch buffer holds the packed FFN input.
+
+Each line below starts with a dispatch barrier. The next residual read
+waits for both expert outputs.
+
+| GDP and shared path | Routed path |
+| --- | --- |
+| QKV, gate, decay and beta projections | Router scores and latent projection |
+| Convolution and gate preparation | Top-10 plan and latent quantization |
+| Recurrent step and output gate | Expert W1 |
+| Output projection | Expert W2 |
+| Residual write and shared input read | Combine and normalize |
+| Shared W1 | Routed output projection |
+| Shared activation then W2, ordered | |
+
+With the server stopped and the GPU reserved, run
+`sh nemochonk/test_overlap.sh PACK LONG_PROMPT.json [BASELINE_BIN]`
+after building. Use at least 32 input tokens and leave 128 tokens free.
+The script compares full logits at each verification width and checks
+greedy output against speculative decoding at depths 1–4. Supply a pack
+with MTP. A separate baseline binary must use the same arithmetic.
+For comparisons across precision changes, use the FP32 fixture gate.
+
+## Optional overlays
+
+The MTP block concatenates normalized next-token embedding first and normalized
+target hidden state second. One sparse MQA and MoE block proposes tokens
+sequentially with a separate BF16 KV cache. Set `DANKATTN_MTP_DEPTH` to
+1 through 4 to fix the draft length. Otherwise the default is three drafts.
+Only the final shifted row goes through the draft vocabulary projection.
+
+A request-local variable-length suffix lookup runs before MTP, matching the
+longest suffix of 3–32 tokens (seeded by the final trigram) with
+frequency-ranked continuations and proposing up to 15 tokens. With MTP enabled,
+the earlier continuation needs room for the configured depth before the current
+suffix. MTP still advances its shifted KV and index caches on lookup hits and
+single-token rounds.
+
+By default, verification of up to five input rows (`M <= 5`) runs a specialized
+`Tape=false` GDP ogate kernel that writes intermediate GDP matrices and
+convolution rings into four additional prefix banks (120.75 MiB on the full
+pack) with zero tape overhead. Wider verification batches (`M = 6..16`, such as
+lookup proposals) run the `Tape=true` GDP ogate kernel, which records an
+11-row compact GDP update tape (~23.75 MiB in borrowed scratch) covering
+`keep = 5..15` for zero-recompute rollback. On a mismatch, the decoder selects
+the matching prefix bank (`keep = 1..4`) or replays the compact tape
+(`keep = 5..15`). Packs that would exceed the engine's 86.5 GiB wired-memory
+ceiling and `DANKATTN_NC_PREFIX=0` fall back to two-bank restore and replay.
+Run `prefixcheck` with a prompt and at least 35 rows of capacity to verify
+both direct prefix banks (`keep = 1..4`) and compact tape rollback
+(`keep = 5..15`) against direct execution.
+
+Set `DANKATTN_NC_ADAPTIVE=1` without an explicit valid `DANKATTN_MTP_DEPTH`
+to let each request probe depths 1–3 and single-token decode. The controller
+starts at depth 3 and probes depth 2 on the second eligible round.
+It skips early depth-1 and single-token probes when the first two drafts
+usually survive. It scores expected committed rows per millisecond using
+conditional acceptance and elapsed time through recovery, including sampling
+and grammar waits inside the round. CLI phase timings remain separate.
+A challenger must lead by more than 2% for two observations. If single-token
+decode wins, the next eight non-lookup MTP decisions advance caches without drafting.
+Lookup uses a fixed depth-3 availability threshold and tracks its own yield
+and time by match-length bucket and proposed span. The CLI reports the
+actual depth histogram, lookup acceptance, prefix selections and replays.
+
+The fourth-draft gate defaults to off (`DANKATTN_NC_FOURTH_MARGIN=0`).
+A finite positive threshold enables a fourth draft when all three initial
+top-1 minus top-2 logit gaps meet the threshold. The GPU measures gaps
+before masks and sampling and gates dispatch without a mid-draft host wait.
+Invalid values disable the gate. A valid explicit `DANKATTN_MTP_DEPTH`
+overrides it. Lookup rounds and short tails skip the gate. Adaptive mode
+compares gated trials against plain depth 3 separately. Each trial contributes
+its elapsed time and a fourth-token yield of zero or one, including zero
+when the gate stays closed. The CLI
+reports eligible rounds, fourth drafts attempted and fourth drafts accepted.
+Compare decode wall time as well as acceptance when tuning the threshold.
+
+`DANKATTN_NC_CONSTRAINED=1` opts masked requests into speculation when the
+request enables it. With room to speculate, a singleton mask supplies the
+proposal directly, skipping draft projections while preserving target sampling.
+For larger masks, a disallowed first draft reduces verification to the
+anchor. Each target sample consumes its own mask, including after an accepted
+draft. A forced span interrupts verification and is fed once. Masks and
+forced spans work with speculation disabled as well. Chat requests with
+`response_format` set to `json_object` or `json_schema` use the shared
+grammar driver from the first token. They skip the thinking budget and
+disable forced spans when returning logprobs.
+
+Pixtral uses 30 layers of width 2,048, bidirectional attention within each image
+and 2D rotary positions. Keep residuals in BF16 or FP32 because the last layer
+can exceed FP16 range. A channel-major 2×2 merge of 14-pixel patches gives
+one projected embedding per 28×28 region. Resize each side to a multiple of 28
+up to 1,540. The 448×336 reference image gives 12 rows of 16 image tokens.
+Each row ends in token 12 except the last, which ends in token 13. Only token
+10 receives a projected embedding.
+
+## Reproduction on Mac Studio
+
+Use the normal server requirements plus `mistral-common==2.0.0rc1` or
+`tiktoken` for the direct Tekken loader. Vision also needs `opencv-python-headless`.
+The gate interpreter needs PyTorch and safetensors. Point `PYTHON` at that
+environment. Stage separate native packs and the FP32/BF16 fixture pairs on disk.
+
+```sh
+python3 nemochonk/convert/pack_nemochonk.py --src "$CHECKPOINT" --out "$NEMOCHONK_MINI" --layers 2
+python3 nemochonk/convert/pack_nemochonk.py --src "$CHECKPOINT" --out "$NEMOCHONK_PACK" --with-mtp
+python3 nemochonk/convert/pack_vision.py --src "$CHECKPOINT" --out "$NEMOCHONK_PACK"
+export NEMOCHONK_MINI NEMOCHONK_PACK NEMOCHONK_FIXTURES NEMOCHONK_REF
+CAP=1048576 sh nemochonk/test_gate.sh
+```
+
+`NEMOCHONK_REF` contains `compare_fixtures.py`. The gate builds the engine,
+stops the NemoChonk server, checks exact single-row versus batched logits on
+the mini-pack, then dumps raw Paris, raw code, chat primes and long 3K prompts.
+Each mean KL against FP32 must be at most the corresponding BF16 mean KL.
+Top-1 agreement across all positions must reach 0.95. The long prompt exercises
+index selection and retains full logits for its final eight rows.
+
+The gate compares 32-token greedy and speculative outputs, checks MTP
+acceptance, runs the long-prompt benchmark and compares adaptive and replay
+outputs with AR. It checks consecutive partial commits, seeded sampling,
+logprobs, mask interruptions and HTTP schemas. It leaves the test server
+running with constrained speculation enabled. With a vision overlay,
+it also checks transcription of NEMO 42 from `NEMOCHONK_REF/test_image.png`. Logs and candidates
+stay under `build/nemochonk-gate.*`. The token-only fixture command cannot
+evaluate vision embeddings. Score vision separately from the final image-end
+token onward when image fixture input is available.
+
+## Benchmarks and provenance
+
+Verified on **Apple M5 Ultra (96 GiB, 64-core GPU, macOS 27.3, `iogpu.wired_limit_mb=90112`)**, `CAP=1048576`, `v2026.12.17.1` (`eb2d924`), native v1 pack (`nemochonk-pack`, 40 blocks + MTP + vision), median of 3 CLI runs:
+
+| Workload | Serial (`OVERLAP=0`) | Overlap (`OVERLAP=1`) | Day-0 (`v2026.12.17`) |
+| --- | ---: | ---: | ---: |
+| `long_3k` prefill (3,072 tok) | 4,592.2 tok/s | **4,652.2 tok/s** | 2,555.9 tok/s (1.82×) |
+| `raw_code` 128-tok AR decode | 87.06 tok/s | **95.43 tok/s** | 53.0 tok/s (1.80×) |
+| `long_3k` 64-tok AR decode | 81.79 tok/s | **90.76 tok/s** | — |
+| `long_3k` 64-tok spec (gated) | — | **104.81 tok/s** | — |
+| `chat_primes` 128-tok spec (gated d4) | 155.92 tok/s | **165.83 tok/s** | 90.5 tok/s (1.83×) |
+| `chat_primes` 128-tok spec (fixed d3) | — | **164.10 tok/s** | — |
+| `chat_primes` 128-tok spec (adaptive) | — | **157.02 tok/s** | — |
+
+Fixture precision gate (`CAP=1048576`, `OVERLAP=1`, vs. FP32 golden): `raw_paris` KL `2.286e-3` (20/20 top-1), `raw_code` KL `3.992e-3` (26/26), `chat_primes` KL `8.459e-3` (24/24), `long_3k` KL `3.790e-2` (99.54% across all 3,072 positions, 8/8 on final scored rows). `prefixcheck` (`keep=1..4` banks + `keep=5..15` compact GDP tape, serial & `OVERLAP=1`) and `resumecheck` (10/10) passed bit-exact. Prompt resume (`check_resume.py`, `DANKATTN_NC_RESUME=1`): 8,192-token follow-up prefill **111 ms** vs. 1,710 ms cold; 8,467-token follow-up **14 ms** vs. 1,808 ms cold.
+
+### Environment variables and opt-in flags
+
+| Variable | Default | Mode | Behavior |
+| --- | --- | --- | --- |
+| `DANKATTN_NC_OVERLAP` | `0` | Opt-in (`1`) | Overlap routed MoE with GDP/DSA decode/verify and independent prefill ops. |
+| `DANKATTN_NC_PREFIX` | `1` | Default-on (`0` disables) | GDP prefix banks (`keep=1..4`) + compact update tape (`keep=5..15`) for partial-commit rollback. |
+| `DANKATTN_NC_MTP_LMHEAD` | `32k` launcher, `0` engine | Configurable | Draft shortlist or full vocabulary (`0`). |
+| `DANKATTN_NC_FOURTH_MARGIN` | `0` | Opt-in (positive) | GPU confidence margin threshold for attempting a 4th MTP draft. |
+| `DANKATTN_NC_ADAPTIVE` | `0` | Opt-in (`1`) | Request-local adaptive MTP depth (1–3 + AR cooldown) and lookup profitability tracking. |
+| `DANKATTN_NC_CONSTRAINED` | `0` | Opt-in (`1`) | Enable speculative decoding on grammar-constrained (`json_object` / `json_schema`) requests. |
+| `DANKATTN_NC_RESUME` | `0` | Opt-in (`1`) | Multi-boundary in-memory text-prompt checkpoint cache on the worker. |
+| `DANKATTN_NC_RESUME_SLOTS` | `3` | With `RESUME=1` (`1..4`) | Number of retained prompt checkpoint boundaries along the active lineage. |
+| `DANKATTN_MTP_DEPTH` | unset | Optional (`1..4`) | Fix MTP draft depth; overrides both `DANKATTN_NC_ADAPTIVE` and `DANKATTN_NC_FOURTH_MARGIN`. |
+| `NEMOCHONK_CAP` / `DANKATTN_CAP` | `1048576` | Server/CLI | Context capacity (affects KV and checkpoint memory budget). |
+
+### Prompt reuse (experimental)
+
+Set `DANKATTN_NC_RESUME=1` on the worker to retain multiple text-prompt
+checkpoints in memory along the active conversation lineage (`3` boundaries by
+default, configurable from `1` to `4` with `DANKATTN_NC_RESUME_SLOTS`). A
+follow-up request with matching speculation mode restores the longest strict
+token prefix and invalidates any skipped descendants because KV/index storage
+is shared. When full, the cache preserves the root boundary (when 2+ slots are
+configured) and recycles the oldest intermediate boundary. Equal-length retries
+cannot reuse their own boundary (logits must be recomputed), but can still
+reuse a shorter matching ancestor. Images, mode changes, cancellation, or
+errors discard checkpoints.
+
+Use only within one trust domain since the cache is shared across requests on
+that worker. The default is off. Each checkpoint uses about 30.375 MiB plus
+4 bytes per context token (~34.4 MiB at 1M cap per slot, or ~103.1 MiB for the
+default 3 slots). If all requested slots do not fit within the engine's
+86.5 GiB wired-memory budget (after GDP prefix banks), resume is disabled with
+a warning. The worker reports reused tokens through OPUS. Prefill chunk
+boundaries can affect floating-point reductions.
+
+Run `DANKATTN_NC_RESUME=1 build/dankattn-nemochonk PACK resumecheck` for
+uninterrupted versus restored logits and drafts. Run
+`python3 nemochonk/check_resume.py build/dankattn-nemochonk PACK` to check
+the worker protocol with reuse off and on. Set `DANKATTN_CAP` to at least 8517
+for the protocol test.
+
+Check `usage.prompt_tokens_details.cached_tokens` on chat responses. A tool
+result can reuse the prompt before the last assistant reply even when the
+client reformats that reply. Keep tool schemas, settings and prior history
+stable. An unrelated request can still invalidate the shared lineage, including
+an automatic chat title. See the [optional OpenCode plugin](../integrations/opencode/README.md).
+
+### Documented dead ends
+
+- **macOS 27.3 Metal 4.1 native FP4/FP8 `matmul2d` (M5 Ultra, 2026-12-17):**
+  Benchmarked Apple's new multi-plane `tensor_blockwise<UE8M0, 32, 1>`
+  `matmul2d` (`MXFP8 × MXFP8 → FP32` and `FP16 × MXFP4 → FP32`) directly
+  against DankAttn's swizzled `mm2.metal` `mmp`/`mmpg` kernels on M5 Ultra.
+  Native `matmul2d` verified exact FP32 accumulation and `UE8M0` scaling, but
+  offered no compute multiplier over BF16 (~80–99 TFLOP/s ceiling) and no
+  `FP8 × FP4` (`w4a8`) operand pair. DankAttn's existing `mmp`/`mmpg` already
+  outperformed native `matmul2d` on dense MXFP8 FFNs (87.1 vs. 80.3 TFLOP/s)
+  and realistic 40-row grouped MXFP4 MoE prefill (86.9 vs. 50.1 TFLOP/s). Kept
+  the v1 swizzled pack and `mmp`/`mmpg` kernels.

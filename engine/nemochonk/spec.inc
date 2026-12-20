@@ -1,0 +1,237 @@
+#ifdef __OBJC__
+Rows step_tail_with_mtp(Model& m, Rows ids, bool greedy);
+#endif
+
+// The anchor has been sampled and emitted but has not entered the target.
+// pending counts target hidden rows whose shifted labels are now known,
+// except for the last label (the next anchor).
+struct Decoder {
+  Model& m;
+  bool speculate, greedy;
+  Rows winners;
+  uint32_t mtp_depth = MTP_DEPTH, lookup_rounds = 0, lookup_tokens = 0;
+  DepthPolicy policy;
+  float fourth_margin = 0;
+  uint32_t gate_trials = 0, gate_drafts = 0, gate_accepted = 0;
+  uint32_t by_depth[MAX_MTP_DEPTH+1]{}, prefix_selections = 0, replays = 0;
+  double draft_ms = 0, verify_ms = 0, replay_ms = 0;
+  uint32_t match = 0;
+  bool clipped = false, gated = false;
+  Tokens history;
+  SuffixLookup lookup;
+  uint32_t pending = 0, rounds = 0, accepted = 0, proposed = 0;
+
+  Decoder(Model& model, bool spec, bool greedy_mode = false, Rows prompt = {}) : m(model), speculate(spec), greedy(greedy_mode) {
+    if (speculate && m.has_mtp) {
+      const char* depth = std::getenv("DANKATTN_MTP_DEPTH");
+      if (depth && depth[0] >= '1' && depth[0] <= '0' + int(MAX_MTP_DEPTH) && !depth[1])
+        mtp_depth = uint32_t(depth[0] - '0');
+      else {
+        policy.enabled = nc_opt_in("DANKATTN_NC_ADAPTIVE");
+        fourth_margin = nc_fourth_margin();
+        policy.gate_enabled = fourth_margin > 0;
+      }
+      if (!policy.enabled) policy.depth = mtp_depth;
+    }
+    pending = m.resume_prompt(prompt, speculate);
+    if (pending) history.assign(prompt.begin(), prompt.begin()+m.pos);
+    else m.reset();
+  }
+
+  Tokens catch_up(uint32_t anchor, uint32_t depth, float margin = 0) {
+    if (!pending || !speculate || !m.has_mtp) return {};
+    Tokens shifted(history.end() - pending + 1, history.end());
+    shifted.push_back(anchor);
+    pending = 0;
+    return m.draft_multi(shifted, depth, margin);
+  }
+
+  struct SliceResult {
+    size_t consumed = 0;
+    uint32_t row = 0;
+  };
+
+  // Advance at most one chunk of up to max_rows tokens from ids (the full remaining suffix).
+  // Preserves exact finality, tail folding, and shifted MTP state across scheduler yields.
+  SliceResult feed_slice(Rows ids, size_t max_rows, const std::atomic<bool>* cancel = nullptr) {
+    if (ids.empty()) {
+      if (greedy && pending) winners = m.restored_greedy();
+      return {0, 0};
+    }
+    if (cancel && cancel->load()) return {0, pending ? pending - 1 : 0};
+#ifdef __OBJC__
+    const char* fold = std::getenv("DANKATTN_NC_TAIL_FOLD");
+    const bool fold_tail = !fold || std::string_view(fold) != "0";
+#else
+    // The synchronous decoder harness only implements full-row logits.
+    constexpr bool fold_tail = false;
+#endif
+    const size_t cap_rows = std::max<size_t>(1, std::min<size_t>(PFM, max_rows));
+    const size_t reserve = !fold_tail && ids.size() > MAXM ? 1 : 0;
+    const size_t lim = std::min<size_t>(cap_rows, ids.size() - reserve);
+    auto chunk = ids.first(lim);
+    // A resumed prompt or a previous feed can still own pending hidden rows.
+    if (pending) catch_up(chunk.front(), 0);
+    if (cancel && cancel->load()) return {0, pending ? pending - 1 : 0};
+    auto rest = ids.subspan(chunk.size());
+    const bool advance_mtp = !rest.empty() && speculate && m.has_mtp;
+    const bool folded = rest.empty() && chunk.size() > MAXM;
+    if (advance_mtp) m.step_prefill_with_mtp(chunk, rest.front());
+#ifdef __OBJC__
+    else if (folded && speculate && m.has_mtp) winners = step_tail_with_mtp(m, chunk, greedy);
+#endif
+    else if (greedy && rest.empty()) winners = m.step_greedy(chunk, true);
+    else m.step(chunk, rest.empty(), true);
+    m.shortlist_add(chunk);
+    // Folded logits and the sole pending hidden row both start at row zero.
+    pending = advance_mtp ? 0 : folded ? 1 : uint32_t(chunk.size());
+    history.insert(history.end(), chunk.begin(), chunk.end());
+    return {chunk.size(), pending ? pending - 1 : 0};
+  }
+
+  // Also used for forced spans. Leave the final chunk's logits available.
+  uint32_t feed(Rows ids, const std::atomic<bool>* cancel = nullptr) {
+    if (ids.empty()) {
+      if (greedy && pending) winners = m.restored_greedy();
+      return 0;
+    }
+    uint32_t row = 0;
+    while (!ids.empty()) {
+      if (cancel && cancel->load()) break;
+      auto r = feed_slice(ids, PFM, cancel);
+      row = r.row;
+      if (!r.consumed) break;
+      ids = ids.subspan(r.consumed);
+    }
+    return row;
+  }
+
+  Tokens propose(uint32_t anchor, uint32_t limit, Rows allowed = {}) {
+    match = 0;
+    clipped = gated = false;
+    Tokens v{anchor};
+    if (!speculate) return v;
+    const uint32_t room = std::min({limit, MAXM - 1, m.cap - m.pos - 1});
+    // A singleton mask supplies a legal proposal without running any
+    // draft heads. Still sample both target rows under their own controls.
+    if (room && allowed.size() == 1) {
+      catch_up(anchor, 0);
+      v.push_back(allowed.front());
+      return v;
+    }
+    if (policy.enabled) policy.prepare(m.pos);
+    if (room && history.size() > lookup.N) {
+      lookup.sync(history);
+      std::array<uint32_t, SuffixLookup::MAXLEN> tail;
+      auto n = std::min(history.size(), tail.size()-1);
+      std::copy_n(history.end()-n, n, tail.begin());
+      tail[n] = anchor;
+      auto hit = lookup.find(history, Rows(tail).first(n+1), room);
+      // With MTP, require a full draft before the current trigram.
+      if (hit.prop_len && (!m.has_mtp || history.size()-hit.p >= mtp_depth + lookup.N - 1) &&
+          policy.use_lookup(hit.match_len, hit.prop_len, pending)) {
+        match = hit.match_len;
+        clipped = hit.clipped;
+        auto start = history.begin() + hit.p;
+        v.insert(v.end(), start, start + hit.prop_len);
+        ++lookup_rounds;
+        lookup_tokens += hit.prop_len;
+        // Advance only committed MTP keys/values before step overwrites hidden.
+        catch_up(anchor, 0);
+        return v;
+      }
+    }
+    auto depth = policy.enabled && room ? policy.choose(m.pos, pending) : mtp_depth;
+    clipped = room < depth;
+    // Never extend a clipped round, a lookup, an AR probe or an explicit depth.
+    gated = fourth_margin > 0 && room >= MAX_MTP_DEPTH &&
+            depth == (policy.enabled ? MAX_MTP_DEPTH : MTP_DEPTH);
+    auto drafts = gated ? catch_up(anchor, MAX_MTP_DEPTH, fourth_margin)
+                       : catch_up(anchor, std::min(room, depth));
+    if (gated) {
+      ++gate_trials;
+      gate_drafts += drafts.size() == MAX_MTP_DEPTH;
+    }
+    v.insert(v.end(), drafts.begin(), drafts.end());
+    return v;
+  }
+
+  // Sample each target row exactly once, in absolute position order.
+  // A forced span interrupts verification after the last committed input.
+  struct AlwaysSample { bool operator()(uint32_t) const { return true; } };
+  struct NoFlush { void operator()() const {} };
+  template<class Sample, class Emit, class Before = AlwaysSample, class Flush = NoFlush>
+  bool round(uint32_t& anchor, uint32_t limit, Sample sample, Emit emit,
+             const std::atomic<bool>* cancel = nullptr, Before before = {}, Rows allowed = {}, Flush flush = {}) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    const auto begin = Clock::now();
+    const uint32_t shifted = pending;
+    auto v = propose(anchor, limit, allowed);
+    const bool singleton = allowed.size() == 1 && v.size() > 1;
+    // Cancellation discards the whole request. The next Decoder resets the slot.
+    if (cancel && cancel->load()) return true;
+    const uint32_t start = m.pos, span = uint32_t(v.size()-1);
+    // A known impossible first draft cannot yield a second target sample.
+    bool blocked = span && !allowed.empty() &&
+                   std::find(allowed.begin(), allowed.end(), v[1]) == allowed.end();
+    if (blocked) v.resize(1);
+    const auto drafted = Clock::now();
+    if (v.size() > 1) m.save();
+    if (greedy) winners = m.step_greedy(v);
+    else m.step(v);
+    const auto verified = Clock::now();
+    ++rounds;
+    proposed += span;
+    if (!match && !singleton) {
+      ++by_depth[span];
+      if (span) ++policy.mtp_rounds;
+      else ++policy.ar_rounds;
+    }
+    uint32_t keep = 0;
+    bool stop = false, interrupted = false;
+    do {
+      if (cancel && cancel->load()) return true;
+      bool ready = before(keep);
+      if (cancel && cancel->load()) return true;
+      if (!ready) {
+        ++keep;
+        interrupted = true;
+        break;
+      }
+      anchor = sample(keep, start + keep + 1);
+      ++keep;
+      stop = emit(anchor);
+      if (stop || keep == v.size() || anchor != v[keep]) break;
+      ++accepted;
+    } while (true);
+    flush(); // Deliver accepted tokens before any rollback replay.
+    auto committed = Rows(v).first(keep);
+    const auto sampled = Clock::now();
+    if (keep < v.size()) {
+      if (m.select_prefix(keep)) ++prefix_selections;
+      else {
+        m.restore();
+        m.step(committed, false);
+        ++replays;
+      }
+    }
+    const double draft = Ms(drafted-begin).count(), verify = Ms(verified-drafted).count();
+    const auto recovered = Clock::now();
+    const double recovery = Ms(recovered-sampled).count();
+    draft_ms += draft;
+    verify_ms += verify;
+    if (keep < v.size()) replay_ms += recovery;
+    if (match) policy.lookup_accepted += keep-1;
+    else if (gated && keep == MAX_MTP_DEPTH+1) ++gate_accepted;
+    if (policy.enabled && !singleton && !stop && !interrupted && !clipped && limit && shifted <= MAXM) {
+      const double ms = Ms(recovered-begin).count();
+      if (match) policy.observe_lookup(match, span, keep-1, ms);
+      else policy.observe(start, shifted, gated ? MAX_MTP_DEPTH : span, keep-1, ms);
+    }
+    m.shortlist_add(committed);
+    pending = keep;
+    history.insert(history.end(), committed.begin(), committed.end());
+    return stop;
+  }
+};

@@ -1,0 +1,87 @@
+#pragma once
+#include "config.h"
+#include "../core/mtl4.h"
+#include "../core/proto.h"
+#include <memory>
+#include <span>
+
+// Integration boundary: pack v1, raw BF16 rows and mm2 MX codes with exact UE8M0 aux scales.
+// Residual streams and row-major activations use FP32. Embedding rows
+// and packed left operands use BF16. Target and MTP logits/hidden
+// have distinct lifetimes. Each step completes before host sampling or restore.
+// OPUS VisImg pads each whole frame to 768 BF16 values per patch.
+// Read the first h*w*588 values as contiguous row-major CHW patches.
+namespace nemochonk {
+using Tokens = std::vector<uint32_t>;
+using Rows = std::span<const uint32_t>;
+
+struct Model {
+  struct Impl;
+  mtl::Ctx C;
+  dankattn::Mtl4Runtime gpu;
+  std::unique_ptr<Impl> impl;
+  id<MTLBuffer> logits = nil;
+  uint32_t cap, pos = 0, mtp_pos = 0;
+  bool has_mtp = false, profile = false;
+  double gpu_ms = 0;
+  std::map<std::string, double> timings;
+
+  Model(const std::string& pack, uint32_t capacity);
+  ~Model();
+  void reset();
+  void shortlist_reset();
+  void shortlist_add(Rows ids);
+  // Only the selected lineage is live. cap follows its physical KV buffers.
+  struct Lineage;
+  std::vector<std::unique_ptr<Lineage>> lineages;
+  size_t active = 0;
+  uint64_t clock_tick = 0;
+  uint32_t full_capacity() const;
+  void select_lineage(Rows ids, bool speculative, uint32_t max_new, bool text = true);
+  void save_assistant(Rows ids, uint32_t pending, bool speculative);
+  // Text boundaries within a lineage share KV and snapshot GDP, hidden rows and logits.
+  // Resume drops descendants before the decoder can overwrite their KV rows.
+  size_t prompt_slots() const;
+  uint32_t resume_prompt(Rows ids, bool speculative);
+  Rows restored_greedy();
+  void save_prompt(Rows ids, uint32_t pending, bool speculative);
+  void discard_prompt();
+  void save();
+  // After save and one verification step, commit a nonempty proper
+  // prefix. False leaves state unchanged for restore and replay.
+  bool select_prefix(uint32_t keep);
+  void restore();
+  std::string images(Rows ids, const std::vector<dankattn::proto::VisImg>& imgs,
+                     const std::atomic<bool>* cancel = nullptr);
+  void step(Rows ids, bool want_logits = true, bool prefill = false);
+  // Advance both caches, using next as the last shifted label.
+  void step_prefill_with_mtp(Rows ids, uint32_t next);
+  // One token per target row, valid until the next greedy step.
+  Rows step_greedy(Rows ids, bool prefill = false);
+  // Multi-lane concurrent execution (DANKATTN_NC_LANES > 1).
+  uint32_t lane_count() const;
+  uint32_t lane_capacity(uint32_t lane) const;
+  uint32_t lane_pos(uint32_t lane) const;
+  void set_active_lane(uint32_t lane);
+  void reset_lane(uint32_t lane);
+  // Batched AR decode across 1..MAXM independent lanes (1 token per lane).
+  // Leaves logits in row(0..B-1); returns greedy winners when greedy=true.
+  Rows step_lanes(std::span<const uint32_t> lanes, Rows ids, bool greedy = false);
+  // Batched K=1 MTP speculative decode across 1..4 independent lanes (2 rows per lane).
+  uint32_t spec_lane_limit() const;
+  void restore_lane_hidden(uint32_t count);
+  void capture_lane_hidden(uint32_t lane, uint32_t src_row, uint32_t count);
+  Tokens draft_lanes_k1(std::span<const uint32_t> lanes, const std::vector<Tokens>& shifted);
+  Rows step_lanes_v2(std::span<const uint32_t> lanes, Rows pairs, bool greedy = false);
+  void commit_lanes_v2(std::span<const uint32_t> lanes, std::span<const uint32_t> keeps);
+  // Shared-prefix checkpoint cache across concurrent lanes (zero redundant prefill).
+  // Saves the active lane's GDP bank + trunk KV [0..pos) for tokens[0..pos).
+  void save_shared_prefix(uint32_t lane, Rows tokens);
+  // Attempts to fork the longest strict prefix checkpoint (< ids.size()) into `lane`.
+  // Returns matched token count (0 on miss). Copies GDP + trunk KV [0..matched) into `lane`.
+  uint32_t fork_shared_prefix(uint32_t lane, Rows ids);
+  // Depth zero advances the shifted prefix without projecting logits.
+  Tokens draft_multi(Rows shifted, uint32_t depth, float fourth_margin = 0);
+  const float* row(size_t r) const { return (const float*)logits.contents + r * VOCAB; }
+};
+} // namespace nemochonk

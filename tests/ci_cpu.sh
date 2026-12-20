@@ -1,0 +1,117 @@
+#!/bin/sh
+# Deterministic zero-GPU test suite for DankAttn (runs on Linux CI and macOS).
+# Checks shell syntax, Python syntax, FastAPI selfcheck, all Python unit tests, and C++ unit tests.
+# Usage:
+#   PYTHON=.venv/bin/python sh tests/ci_cpu.sh
+# Optional:
+#   QWEN4_DIR=<dir with tokenizer-compat/tokenizer.json>  runs the full tokenizer/grammar/tools suite
+#   INKLING_REPLAY_PACK=<Inkling pack>                   checks SSE with real tokenizer and fake replies
+#   QWEN4_SKIP_REF=1                                      skips HF transformers reference comparison
+set -eu
+cd "$(dirname "$0")/.."
+
+PY="${PYTHON:-}"
+if [ -z "$PY" ]; then
+  if [ -x .venv/bin/python ]; then PY=".venv/bin/python"
+  else PY="python3"
+  fi
+fi
+
+CXX="${CXX:-}"
+if [ -z "$CXX" ]; then
+  if command -v clang++ >/dev/null 2>&1; then CXX="clang++"
+  elif command -v g++ >/dev/null 2>&1; then CXX="g++"
+  else CXX="c++"
+  fi
+fi
+
+fail=0
+run_step() {
+  label="$1"; shift
+  printf "== %-36s " "$label"
+  out=$("$@" 2>&1) && rc=0 || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    summary=$(printf '%s\n' "$out" | grep -E '^(selfcheck:|OK|Ran [0-9]+|ALL .* PASSED|ERR_CHECK PASSED)' | tail -1 || true)
+    printf "PASS%s\n" "${summary:+  ($summary)}"
+  else
+    printf "FAIL (exit %d)\n" "$rc"
+    printf '%s\n' "$out" | tail -n 30
+    fail=1
+  fi
+}
+
+# 1. Shell script syntax checks
+check_sh() {
+  for s in build.sh install.sh update.sh \
+           server/dankattn_serve.sh server/dankattn_main_serve.sh server/qwen4_serve.sh \
+           server/inkling2_serve.sh server/ernie55_serve.sh hy4/serve_hy4.sh \
+           tests/gate.sh tests/gate_score_fixture.sh tests/ci_cpu.sh tests/gate_studio.sh tests/qwen4.sh \
+           tests/fake/err_check.sh tools/setup_venv.sh tools/lock_deps.sh tools/deploy_studio.sh; do
+    [ -f "$s" ] && sh -n "$s"
+  done
+}
+run_step "shell syntax (sh -n)" check_sh
+run_step "score gate fixture" sh tests/gate_score_fixture.sh
+run_step "Studio gate fixture" sh tests/gate_studio_fixture.sh
+run_step "release and branch upgrades" "$PY" tests/test_upgrade_edges.py
+
+# 2. Python syntax compile check
+check_py_compile() {
+  "$PY" -m py_compile server/*.py server/ernie_chat/*.py convert/*.py tests/*.py tests/fake/*.py tools/w4_sweep.py
+}
+run_step "python syntax (py_compile)" check_py_compile
+
+# 3. Live FastAPI/uvicorn dependency selfcheck (loopback, no GPU)
+run_step "server/selfcheck.py" "$PY" server/selfcheck.py
+
+# 4. Python unit tests (chat, grammar, tools, vision, parallel_2d, API parity)
+export QWEN4_SKIP_REF="${QWEN4_SKIP_REF:-1}"
+run_step "serve packet fixture" "$PY" tests/served_exact.py --fixture
+if [ -n "${INKLING_REPLAY_PACK:-}" ]; then
+  run_step "Inkling SSE replay" "$PY" tests/inkling_replay.py "$INKLING_REPLAY_PACK"
+fi
+for t in tests/test_stream_gaps.py tests/test_contracts.py tests/test_lifecycle.py tests/test_pack_check.py tests/test_qwen4_chat.py \
+         tests/test_qwen4_grammar.py \
+         tests/test_qwen4_tools.py \
+         tests/test_tool_validity_harness.py \
+         tests/test_qwen4_vision.py \
+         tests/test_parallel_2d.py \
+         tests/test_api_parity.py \
+         tests/test_tool_grammar.py \
+         tests/test_streaming_tools_and_schema_qa.py \
+         tests/test_metrics.py \
+         tests/test_http_security.py \
+         tests/test_w4_sweep.py; do
+  [ -f "$t" ] && run_step "$t" "$PY" "$t"
+done
+
+# 5. C++ unit tests (no Metal required)
+check_cpp() {
+  tmpbin=$(mktemp "${TMPDIR:-/tmp}/dankattn_test.XXXXXX") || return 1
+  trap 'rm -f "$tmpbin"' EXIT
+  rc=0
+  "$CXX" -std=c++20 -O2 -Iengine "$1" -o "$tmpbin" && "$tmpbin" || rc=$?
+  rm -f "$tmpbin"
+  trap - EXIT
+  return "$rc"
+}
+run_step "NemoChonk decoder" env CXX="$CXX" "$PY" tests/nemochonk_decoder.py
+run_step "NemoChonk packs" "$PY" -m pytest -q tests/test_nemochonk_pack_gdp.py tests/test_nemochonk_pack_lmhead.py
+run_step "Native contracts" "$PY" -m unittest discover -s tests -p "test_native_*.py"
+run_step "Minds contracts" "$PY" -m unittest discover -s tests -p "test_minds_*.py"
+
+for t in tests/test_minds_proto.cpp tests/test_thousand_minds_sampler.cpp tests/pcache_dir.cpp tests/test_df2_width.cpp tests/test_burst_edit.cpp tests/test_qwen_execution.cpp tests/test_qwen_plan.cpp tests/test_qsa_plan.cpp tests/test_qwen_prefill.cpp tests/test_qwen_rewind.cpp; do
+  run_step "$t" check_cpp "$t"
+done
+
+# 6. Fake-engine HTTP/SSE error & crash-recovery suite (runs when a pack dir is provided)
+if [ -n "${DANKATTN_PACK:-}" ] && [ -f "$DANKATTN_PACK/tokenizer.json" ] && [ -f tests/fake/err_check.sh ]; then
+  run_step "tests/fake/err_check.sh" env PYTHON="$PY" sh tests/fake/err_check.sh server/dankattn_server.py "$DANKATTN_PACK"
+fi
+
+if [ "$fail" -eq 0 ]; then
+  echo "CPU CI PASSED"
+else
+  echo "CPU CI FAILED"
+fi
+exit "$fail"
