@@ -26,7 +26,7 @@ from engine_frontend import (
     parse_chat_params, parse_prediction, PayloadTooLarge, Splitter, Unavailable,
     add_security_args, bad_request, effective_tools, install_security_middleware,
     get_vocab_masker, json_body, make_jinja_env, MAX_MASK_IDS, minds_prune_mode, normalize_messages, num, payload_too_large,
-    queue_callback, register_common_routes, run_chat_completion_n, safe_template_kwargs, unavailable,
+    queue_callback, register_common_routes, run_chat_completion_n, safe_template_kwargs, template_tools, unavailable,
 )
 from json_schema_dfa import JsonSchemaDFA, parse_response_format
 from minds_grammar import MindsGrammarDriver, compile_decisions, compile_enum
@@ -196,8 +196,8 @@ def render(body):
                 raise BadRequest(f"reasoning_effort must be one of {sorted(EFFORT_QWEN4)}")
             kw["reasoning_effort"] = EFFORT_QWEN4[e]
     msgs = normalize_messages(body)
-    eff_tools, _, _, _ = effective_tools(body)
-    return template.render(messages=msgs, tools=eff_tools, add_generation_prompt=True, **kw)
+    tpl_tools = template_tools(body)
+    return template.render(messages=msgs, tools=tpl_tools, add_generation_prompt=True, **kw)
 
 
 TOOL_RE = re.compile(r"<tool_call>\s*<function=([^>\s]+)>(.*?)</function>\s*</tool_call>", re.S)
@@ -648,10 +648,13 @@ async def _linear_chat(request, body, p):
 
             cb = eng.metered(_make_track(q, cdrv))
             c_seed = (seed + i) & ((1 << 64) - 1)
+            dyn_temp = body.get("dyn_temp")
+            if dyn_temp is not None:
+                dyn_temp = bool(dyn_temp)
             eid = await eng.submit_async(ids, max_new, spec, temp, top_p, top_k, c_seed, cb,
                                          group=grp, think_budget=budget, strict=strict,
                                          min_p=min_p, extra_stops=extra_stops, constrained=cdrv is not None, top_logprobs=top_lp, penalties=penalties,
-                                         vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws, loop_depth=loop_depth)
+                                         vision_imgs=vision_imgs, prediction=pred_ids, prediction_workset=pred_ws, loop_depth=loop_depth, dyn_temp=dyn_temp)
             if cdrv is not None:
                 cdrvs.append(cdrv)
                 cdrv.start(eid)

@@ -54,18 +54,39 @@ kernel void ane_pack_frag_to_planar_f16(device const act4_t* src [[buffer(0)]],
   threadgroup half tile[16][33];
   const uint m0 = tg.x * 16u, k0 = tg.y * 32u;
   if (m0 < a.M_ane && k0 < a.C) {
-    const uint row_blk = (a.row0 + m0) >> 4;
+    const uint abs_row = a.row0 + m0;
+    const uint row_blk = abs_row >> 4;
+    const uint rem = abs_row & 15u;
     const uint k_blk = k0 >> 5;
-    const size_t blk4 = (size_t(row_blk) * (a.C >> 5) + k_blk) * 128u;
-    const act4_t v = src[blk4 + tid];
+    const size_t k_stride = size_t(a.C >> 5) * 128u;
     const uint l = tid >> 2;
     const uint q = tid & 3u;
     const uint mm = ((l >> 1) & 3u) | (((l >> 4) & 1u) << 2) | ((q & 1u) << 3);
     const uint kk = ((l & 1u) << 2) | (((l >> 3) & 1u) << 3) | ((q >> 1) << 4);
-    tile[mm][kk + 0u] = half(float(v.x));
-    tile[mm][kk + 1u] = half(float(v.y));
-    tile[mm][kk + 2u] = half(float(v.z));
-    tile[mm][kk + 3u] = half(float(v.w));
+    const size_t blk0 = size_t(row_blk) * k_stride + size_t(k_blk) * 128u;
+    if (rem == 0u) {
+      const act4_t v = src[blk0 + tid];
+      tile[mm][kk + 0u] = half(float(v.x));
+      tile[mm][kk + 1u] = half(float(v.y));
+      tile[mm][kk + 2u] = half(float(v.z));
+      tile[mm][kk + 3u] = half(float(v.w));
+    } else {
+      if (mm >= rem) {
+        const act4_t v0 = src[blk0 + tid];
+        const uint dm = mm - rem;
+        tile[dm][kk + 0u] = half(float(v0.x));
+        tile[dm][kk + 1u] = half(float(v0.y));
+        tile[dm][kk + 2u] = half(float(v0.z));
+        tile[dm][kk + 3u] = half(float(v0.w));
+      } else {
+        const act4_t v1 = src[blk0 + k_stride + tid];
+        const uint dm = 16u - rem + mm;
+        tile[dm][kk + 0u] = half(float(v1.x));
+        tile[dm][kk + 1u] = half(float(v1.y));
+        tile[dm][kk + 2u] = half(float(v1.z));
+        tile[dm][kk + 3u] = half(float(v1.w));
+      }
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint k_sub = tid >> 2;

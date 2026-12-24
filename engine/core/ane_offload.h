@@ -590,8 +590,12 @@ struct AneOffload {
       }
     }
 
-    // Require M >= 3072 to switch to hybrid MTL3+ANE so M <= 2048 chunks stay on MTL4 (zero regression)!
+    // Default M >= 3072 for hybrid MTL3+ANE; override via DANKATTN_ANE_MIN_M (e.g. 2048) for A/B hill-climbing
     min_M = 3072u;
+    if (const char* em = getenv("DANKATTN_ANE_MIN_M")) {
+      const int v = atoi(em);
+      if (v >= 512) min_M = uint32_t(v);
+    }
 
     worker = std::thread([this]() {
       pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);

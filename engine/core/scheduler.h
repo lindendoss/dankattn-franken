@@ -191,6 +191,11 @@ struct LoopGuard {
     n++;
     return hit;
   }
+  uint32_t max_run() const {
+    uint32_t mr = 0u;
+    for (uint32_t p = 1; p <= P; p++) if (run[p] > mr) mr = run[p];
+    return mr;
+  }
 };
 
 // Adaptive prefill chunk size: full `max_pf` when no lanes are decoding; shrinks to `dec_chunk`

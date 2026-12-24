@@ -231,13 +231,30 @@ void Model::encode_layer(Rec& rc, Layer& l, uint32_t M, uint32_t p0, int mode, u
         sa.cap = plan.stride * ratio;  // these kernels only use cap for the scores
         const size_t iq_off = size_t(first) * inh * ihd * 4;
         e = rc.op("qsa_sc");
-        [e setComputePipelineState:k_qsa_scores];
-        [e setBuffer:iq offset:iq_off atIndex:0];
-        [e setBuffer:l.bk offset:0 atIndex:1];
-        [e setBuffer:scores offset:0 atIndex:2];
-        [e setBytes:&sa length:sizeof sa atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake(((sa.p0 + sa.M) / ratio + 127) / 128, (sa.M + 16 / inh - 1) / (16 / inh), 1)
-             threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        static const bool use_qsa_pf64 = dankattn::env_b("DANKATTN_QSA_PF64", true);
+        if (use_qsa_pf64 && !decode && k_qsa_scores_pf64 && ihd == 128 && inh == 4 && sa.M >= 64) {
+          const uint32_t sa_maxnb = (sa.p0 + sa.M) / ratio;
+          const uint32_t row_tiles = (sa.M + 63u) / 64u;
+          const uint32_t block_tiles = (sa_maxnb + 31u) / 32u;
+          const uint32_t steps = std::clamp<uint32_t>(
+              uint32_t((uint64_t(row_tiles) * block_tiles + 255u) / 256u), 1u, 8u);
+          const uint32_t block_groups = block_tiles ? (block_tiles + steps - 1u) / steps : 1u;
+          [e setComputePipelineState:k_qsa_scores_pf64];
+          [e setBuffer:iq offset:iq_off atIndex:0];
+          [e setBuffer:l.bk offset:0 atIndex:1];
+          [e setBuffer:scores offset:0 atIndex:2];
+          [e setBytes:&sa length:sizeof sa atIndex:3];
+          [e dispatchThreadgroups:MTLSizeMake(block_groups, row_tiles, 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        } else {
+          [e setComputePipelineState:k_qsa_scores];
+          [e setBuffer:iq offset:iq_off atIndex:0];
+          [e setBuffer:l.bk offset:0 atIndex:1];
+          [e setBuffer:scores offset:0 atIndex:2];
+          [e setBytes:&sa length:sizeof sa atIndex:3];
+          [e dispatchThreadgroups:MTLSizeMake(((sa.p0 + sa.M) / ratio + 127) / 128, (sa.M + 16 / inh - 1) / (16 / inh), 1)
+               threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        }
         if (qmt_nb && decode && maxnb >= qmt_nb) {
           // Decode always uses one full-stride slab, including the multi-pass selector.
           for (uint32_t pass = 0; pass < 6; pass++) {
@@ -681,7 +698,8 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
     const bool nobar = commit_overlap && ga.mode == 2 && gdn_commit_started;
     e = rc.op("gdn", !nobar);
     if (ga.mode == 2) gdn_commit_started = true;
-    [e setComputePipelineState:(k_gdn_verify && ga.mode == 1 && M >= 4 ? k_gdn_verify : k_gdn)];
+    const bool use_verify_fast = (k_gdn_verify && ga.mode != 2 && M >= 4);
+    [e setComputePipelineState:(use_verify_fast ? k_gdn_verify : k_gdn)];
     [e setBuffer:gi offset:0 atIndex:0];
     [e setBuffer:l.convh offset:0 atIndex:1];
     [e setBuffer:l.conv.b offset:l.conv.off atIndex:2];
@@ -691,13 +709,14 @@ void Model::encode_gdn(Rec& rc, Layer& l, id<MTLBuffer> gi, const GdnArgs& ga, u
     [e setBuffer:l.gnorm.b offset:l.gnorm.off atIndex:6];
     [e setBuffer:of offset:0 atIndex:7];
     [e setBytes:&ga length:sizeof ga atIndex:8];
+    const uint32_t gdn_tpt = (use_verify_fast ? gdn_verify_nsg : gdn_nsg) * 32u;
     if (ga.mode == 2 && commit_overlap) {
       pf = {};
-      [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, 0)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, gdn_tpt, 0)) threadsPerThreadgroup:MTLSizeMake(gdn_tpt, 1, 1)];
       return;
     }
     pf_set(l.out);  // mm.out follows
-    [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, 1024, pf_gdn)) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1 + pf_ride(e, nv, 1, gdn_tpt, pf_gdn)) threadsPerThreadgroup:MTLSizeMake(gdn_tpt, 1, 1)];
     pf = {};
     return;
   }
@@ -820,7 +839,7 @@ void Model::prepare_sampling_rows(uint32_t ahead) {
     const uint32_t start = ln.p0 + ahead + (ahead == 2 ? ln.m->mtp_lane_origin : 0u);
     for (uint32_t r = 0; r < ln.M; r++)
       row_samp.push_back({ln.m->temp, ln.m->top_p, ln.m->top_k, uint32_t(ln.m->sample_seed),
-                          uint32_t(ln.m->sample_seed >> 32), start + r, ln.m->min_p});
+                          uint32_t(ln.m->sample_seed >> 32), start + r, ln.m->min_p, ln.m->dyn_temp_min});
   }
 }
 
@@ -840,7 +859,7 @@ void Model::encode_head(Rec& rc, const Lin& dn, const Lin& up, const Raw& norm, 
   // row r predicts position p0 + r + 1
   SampleArgs sa{
       M, head ? head->N : lm_head.N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), p0 + 1,
-      mapped ? 1u : 0u, per_row ? 1u : 0u, min_p};
+      mapped ? 1u : 0u, per_row ? 1u : 0u, min_p, dyn_temp_min, dyn_h_lo, dyn_h_hi, dyn_v_damp};
   const void* rs = per_row ? (const void*)row_samp.data() : (const void*)&sa;
   const size_t rs_len = per_row ? row_samp.size() * sizeof(RowSamp) : sizeof sa;
   id<MTLComputeCommandEncoder> e;
@@ -927,7 +946,22 @@ bool Model::encode_lm_pruned(Rec& rc, uint32_t M, const void* rs, size_t rs_len,
   [e setBytes:&la length:sizeof la atIndex:5];
   [e setBytes:rs length:rs_len atIndex:6];
   [e setBuffer:lp_xn offset:0 atIndex:7];
+  [e setBuffer:lp_seed offset:0 atIndex:8];
   [e dispatchThreadgroups:MTLSizeMake(nch, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  static const bool lp_seed_on = dankattn::env_b("DANKATTN_LP_SEED", true);
+  if (lp_seed_on && lm_head.bits == 8 && k_lp_seed_w8) {
+    e = rc.op("lm.seed");
+    [e setComputePipelineState:k_lp_seed_w8];
+    [e setBuffer:lm_head.w offset:lm_head.woff atIndex:0];
+    [e setBuffer:lm_head.s offset:lm_head.soff atIndex:1];
+    [e setBuffer:xf offset:0 atIndex:2];
+    [e setBuffer:lp_xn offset:0 atIndex:3];
+    [e setBuffer:lp_seed offset:0 atIndex:4];
+    [e setBuffer:lp_bar offset:0 atIndex:5];
+    [e setBytes:&la length:sizeof la atIndex:6];
+    [e setBytes:rs length:rs_len atIndex:7];
+    [e dispatchThreadgroups:MTLSizeMake(M, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
   e = rc.op("lm.select");
   [e setComputePipelineState:k_lp_mark];
   [e setBuffer:lp_yh offset:0 atIndex:0];
@@ -937,6 +971,7 @@ bool Model::encode_lm_pruned(Rec& rc, uint32_t M, const void* rs, size_t rs_len,
   [e setBuffer:lp_tk offset:0 atIndex:4];
   [e setBytes:&la length:sizeof la atIndex:5];
   [e setBytes:rs length:rs_len atIndex:6];
+  [e setBuffer:lp_bar offset:0 atIndex:7];
   [e dispatchThreadgroups:MTLSizeMake(nch, M, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
   e = rc.op("lm.select");
   [e setComputePipelineState:k_lp_bucket];
@@ -1423,7 +1458,7 @@ bool Model::encode_mm_up_ane(Rec& rc, const Lin& up, uint32_t up_idx, uint32_t M
   ane_in->enqueue(bid, up_idx, 1u, seq, seq);
   if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
   [rc.cb encodeSignalEvent:ane_in->req_ev value:seq];
-  mm(rc, "mm.up", up, df, ymw, M_gpu, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 0);
+  mm(rc, "mm.up", up, df, ymw, M_gpu, 0, 0, 0, nil, 0, 1.0f, true, 2, xf, hn, x, 1u);
   if (rc.e) { [rc.e endEncoding]; rc.e = nil; }
   [rc.cb encodeWaitForEvent:ane_in->done_ev value:seq];
 
@@ -1734,7 +1769,7 @@ void Model::encode_commit(Rec& rc, uint32_t j, id<MTLBuffer> gpu_acc) {
         [e setBytes:&ga length:sizeof ga atIndex:8];
         [e setBuffer:gpu_acc offset:0 atIndex:9];
       }
-      [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+      [e dispatchThreadgroups:MTLSizeMake(nv, 1, 1) threadsPerThreadgroup:MTLSizeMake(gdn_nsg * 32u, 1, 1)];
     } else {
       encode_gdn(rc, l, l.gin, ga, j);
     }
@@ -1944,7 +1979,7 @@ void Model::encode_gdn_lanes_b(Rec& rc, Layer& l, size_t li, int mode) {
   [e setBuffer:of offset:0 atIndex:7];
   [e setBytes:&ga length:sizeof ga atIndex:8];
   if (!rc.mtl4_e) [e useResources:res.data() count:res.size() usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-  [e dispatchThreadgroups:MTLSizeMake(nv, 1, jl.size()) threadsPerThreadgroup:MTLSizeMake(1024, 1, 1)];
+  [e dispatchThreadgroups:MTLSizeMake(nv, 1, jl.size()) threadsPerThreadgroup:MTLSizeMake(gdn_nsg * 32u, 1, 1)];
 }
 
 // Batched attention shares one K/V scale offset. Mixed strides need per-slot RoPE and dispatches.
@@ -2810,6 +2845,11 @@ bool Model::read_prefix_header(const std::string& path, uint64_t expected_fp,
                                std::vector<uint32_t>& out_toks, size_t* out_bytes) const {
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
+#ifdef F_GLOBAL_NOCACHE
+  fcntl(fileno(f), F_GLOBAL_NOCACHE, 1);
+#elif defined(F_NOCACHE)
+  fcntl(fileno(f), F_NOCACHE, 1);
+#endif
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != expected_fp || hdr.pos == 0 || hdr.pos > cap ||
@@ -2862,6 +2902,11 @@ bool Model::save_prefix_synced(const std::string& path, double* out_ms, size_t* 
   const std::string tmp = path + ".tmp";
   int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) return false;
+#ifdef F_GLOBAL_NOCACHE
+  fcntl(fd, F_GLOBAL_NOCACHE, 1);
+#elif defined(F_NOCACHE)
+  fcntl(fd, F_NOCACHE, 1);
+#endif
   FILE* f = fdopen(fd, "wb");
   if (!f) { close(fd); unlink(tmp.c_str()); return false; }
   uint32_t crc = ~0u;
@@ -2949,6 +2994,11 @@ bool Model::load_prefix_synced(const std::string& path, double* out_ms, bool all
   const auto t0 = std::chrono::steady_clock::now();
   FILE* f = fopen(path.c_str(), "rb");
   if (!f) return false;
+#ifdef F_GLOBAL_NOCACHE
+  fcntl(fileno(f), F_GLOBAL_NOCACHE, 1);
+#elif defined(F_NOCACHE)
+  fcntl(fileno(f), F_NOCACHE, 1);
+#endif
   Q4PrefixHdr hdr{};
   if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != Q4_PCACHE_MAGIC ||
       hdr.version != Q4_PCACHE_VERSION || hdr.fp != prefix_fingerprint() || hdr.pos == 0 || hdr.pos > cap ||
@@ -3621,7 +3671,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   mm(rc, "df2.head", *head, df2_frag, logits, proposals);
   const bool mapped = (head == &mtp_head) && has_sub_head;
   if (df2_has_sel) {
-    const uint32_t n_blk = (head->N <= 32768u) ? 16u : 64u;
+    const uint32_t n_blk = (df2_sub_merge || head->N <= 32768u) ? 16u : 64u;
     struct { uint32_t V_valid, V_pad, mapped, n_blk; } tka{head->N, head->N, mapped ? 1u : 0u, n_blk};
     e = rc.op("df2.tk1");
     {
@@ -3684,7 +3734,7 @@ void Model::encode_df2_draft(Rec& rc, uint32_t anchor_tok, uint32_t gamma, id<MT
   if (temp > 0.0f) {
     SampleArgs sa{
         gamma, head->N, temp, top_p, top_k, uint32_t(sample_seed), uint32_t(sample_seed >> 32), df2_ctx_pos + 1u,
-        mapped ? 1u : 0u, 0u, min_p};
+        mapped ? 1u : 0u, 0u, min_p, dyn_temp_min, dyn_h_lo, dyn_h_hi, dyn_v_damp};
     encode_sample(rc, "df2.sample", logits, amax_i, &sa, sizeof sa, mapped ? sub_ids.b : logits, mapped ? sub_ids.off : 0,
                   &sa, sizeof sa, gamma, sa.N);
   }
@@ -3976,6 +4026,11 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   const bool row_cost_on = width.mode && dankattn::env_b("DANKATTN_DF2_ROW_COST", true);
   const bool price_lookup = row_cost_on && !getenv("DANKATTN_PMIN");
   Df2RowCost row_cost;
+  if (const char* pe = getenv("DANKATTN_DF2_PRIOR"); pe && atof(pe) > 0.0) {
+    row_cost.prior_slope = atof(pe);
+  } else if (m5_pro && !big_gpu) {
+    row_cost.prior_slope = 1.45;  // M5 Pro calibrated marginal verify slope (~1.45 ms/row vs M5 Ultra 0.526)
+  }
   auto choose_width = [&](const float* prob, uint32_t count) {
     if (!row_cost_on) return df2_sched.choose(prob, count);
     return row_cost.choose(count, df2_sched.lam, [&](uint32_t i) {
@@ -3991,11 +4046,12 @@ uint32_t Model::generate(const std::vector<uint32_t>& prompt, uint32_t max_new, 
   static const bool SMIN_SET = getenv("DANKATTN_STREAK_MIN") != nullptr;
   static const uint32_t SMIN = SMIN_SET ? uint32_t(atoi(getenv("DANKATTN_STREAK_MIN"))) : (BURST_EDIT ? 16u : 48u);
   lk.enabled = BURST_EDIT;
+  lk.zero_rollback = burst_prefix;
   lk.hist_smin = SMIN;
   lk.good = 0;
   lk.cooldown = 0;
   lk.bursts_seen = 0;
-  lk.burst_bet = 32;
+  lk.burst_bet = (lk.has_prediction() && lk.pred_apply) ? 64u : 32u;
   if (!lk.has_prediction()) {
     lk.cursor_src = Lookup::SRC_NONE;
     lk.cursor_pos = Lookup::NONE;

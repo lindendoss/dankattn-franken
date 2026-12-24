@@ -265,7 +265,7 @@ struct Model {
   Raw mix_norm, embed;
   NgramTable* ngram = nullptr;
   // kernels
-  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w6g128 = nil, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_verify = nil, k_gdn_acc = nil,
+  id<MTLComputePipelineState> k_mm_w8g128, k_mm_w8g64, k_mm_w6g128 = nil, k_mm_w5g128 = nil, k_mm_w4g128, k_mm_w4g128_grp, k_mm_w4g64_grp, k_mm_w8g128_grp = nil, k_mm_w8g64_grp = nil, k_mm_w4g64, k_mm_w4g128_grp_x2, k_mm_w8g64_x1, k_hc_pre, k_hc_pre_pf, k_hc_pre_pf_q8 = nil, k_hc_mid, k_hc_mix, k_gdn, k_gdn_verify = nil, k_gdn_acc = nil,
       k_embed, k_argmax, k_route, k_plan, k_act, k_comb, k_attn_prep, k_attn_blocks, k_qsa, k_attn_rows,
       k_ple_gate, k_ple_conv, k_ple_conv_acc = nil;
   // scratch
@@ -274,6 +274,7 @@ struct Model {
       ple_e, ple_gv, ple_gvn, mix_x, part, counters, h_tgt, hsrc, mtp_h, seed_h, erows, pe, ph;
   id<MTLComputePipelineState> k_copy, k_rms_frag, k_mtp_fuse, k_route_rows, k_plan_tiles, k_gather, k_comb_tiles;
   bool fused_layout = false, attn_mma = false;
+  uint32_t gdn_nsg = 16, gdn_verify_nsg = 8;
   bool kv8 = kv8_default();  // K/V caches as int8 + half scale per 32 dims (attn.metal kv8_scales)
   size_t kv_data(size_t rows) const { return rows * nkv * hd; }
   size_t kv_bytes(size_t ntok) const { return kv8 ? ntok * nkv * hd + ntok * nkv * (hd / 32) * 2 : ntok * nkv * hd * 2; }
@@ -288,7 +289,7 @@ struct Model {
   id<MTLSharedEvent> ple_event;
   uint64_t ple_wait = 0, ple_counter = 0;
   dispatch_group_t plain_rows_grp = nil;  // forward(): this step's async n-gram rows (nil: none in flight)  // > 0: wait for ple_event >= ple_wait before PLE
-  id<MTLComputePipelineState> k_qsa_scores, k_qsa_compact = nil;
+  id<MTLComputePipelineState> k_qsa_scores, k_qsa_scores_pf64 = nil, k_qsa_compact = nil;
   size_t qsa_slab_words = 0;  // score scratch available for sub-batching, or zero for the original layout
   uint32_t qsa_compact_nb = 0;  // minimum complete blocks at the first prefill row
   // long-context block select (attn.metal qsa_mt): decode/verify rows with >= qmt_nb blocks
@@ -301,16 +302,17 @@ struct Model {
   uint32_t samp_rows = 0;
   // exact lm_head pruning (DANKATTN_LM_PRUNE=1, 2 = also run the full head and check; ops.metal lp_*): a W8
   // shadow head and per-row bounds built at load from a 16-bit head; candidates recomputed with the head's mm2
-  static constexpr uint32_t LP_CAP = 64;  // gathered fragments (2,048 rows); more falls back to the full head
+  static constexpr uint32_t LP_CAP = 128;  // gathered fragments (4,096 rows); more falls back to the full head
   int lp_mode = 0;
   bool lp_report_owner = false;
   uint32_t lp_n = 0;
   bool lp_full = false;  // a caller reads the whole logits row (logprobs, exact lanes, grammar, TOL, debug)
   Lin lmq, lpw;
-  id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil;
+  id<MTLBuffer> lp_c = nil, lp_yh = nil, lp_tk = nil, lp_bits = nil, lp_slot = nil, lp_ctl = nil, lp_y = nil, lp_xn = nil,
+                lp_seed = nil, lp_bar = nil;
   id<MTLBuffer> lp_ref = nil, lp_refi = nil, lp_st = nil;
-  id<MTLComputePipelineState> k_lp_chunk = nil, k_lp_mark = nil, k_lp_bucket = nil, k_lp_gather = nil, k_lp_gather_w8 = nil, k_lp_scatter = nil,
-                              k_lp_check = nil, k_lp_scatter_max = nil;
+  id<MTLComputePipelineState> k_lp_chunk = nil, k_lp_seed_w8 = nil, k_lp_mark = nil, k_lp_bucket = nil, k_lp_gather = nil,
+                              k_lp_gather_w8 = nil, k_lp_scatter = nil, k_lp_check = nil, k_lp_scatter_max = nil;
   id<MTLBuffer> mm_ind = nil;  // mm(): dispatch the main grid indirectly from mm_ind at mm_ind_off
   size_t mm_ind_off = 0;
   void lp_build(const Model* share, bool big_gpu);
@@ -333,6 +335,7 @@ struct Model {
   };
   std::vector<RowKernel> row_kernels, verify_kernels, expert_kernels[2], dense_kernels[2];
   id<MTLComputePipelineState> k_hc_pre_residual = nil;
+  bool dec_hn_bf16 = false;
   id<MTLComputePipelineState> k_mm_w16 = nil, k_epi1_w16 = nil, k_epi2_w16 = nil;
   id<MTLComputePipelineState> k_mmp_w16[3] = {}, k_mmp_w16_nf2[3] = {}, k_mmp_w16_nf1f[3] = {};
   bool act_fp16 = false, has_w16 = false;
@@ -540,6 +543,7 @@ struct Model {
   std::vector<uint32_t> pending_toks;
   // sampling (temp <= 0: greedy)
   float temp = 0.0f, top_p = 1.0f, min_p = 0.0f;
+  float dyn_temp_min = 0.0f, dyn_h_lo = 0.15f, dyn_h_hi = 1.80f, dyn_v_damp = 0.20f;
   bool tol_off = false;  // this request asked for exact acceptance (request flags & 8): DANKATTN_TOL does not apply
   uint32_t top_k = 20;
   uint64_t sample_seed = 0;
@@ -549,9 +553,9 @@ struct Model {
     uint32_t M, N;
     float temp, top_p;
     uint32_t top_k, seed_lo, seed_hi, pos0, mapped, per_row;
-    float min_p;
+    float min_p, dyn_min, dyn_h_lo, dyn_h_hi, dyn_v_damp;
   };
-  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p; };
+  struct RowSamp { float temp, top_p; uint32_t top_k, seed_lo, seed_hi, pos; float min_p, dyn_min; };
   std::vector<RowSamp> row_samp;
   void prepare_sampling_rows(uint32_t ahead);
   bool lane_rows = false;  // a forward_lanes step is being encoded: sampling comes from row_samp only
@@ -589,8 +593,10 @@ struct Model {
   dankattn::Mtl4Runtime* mtl4 = nullptr;  // Metal 4 command encoding (DANKATTN_MTL4=1)
   uint32_t cap = 0;        // logical context limit
   uint32_t kv_cap = 0;     // allocated rows and K/V scale stride
+  uint32_t kv_init_cap = 0; // baseline lazy KV cap to shrink back to after long-context spikes
   bool lazy_kv = false;
   void ensure_kv_cap(size_t needed_end, size_t live_hint = 0);
+  void shrink_kv_if_oversized(size_t live_hint = 0);
   void allocate_kv(Layer& l, uint32_t rows, id<MTLResidencySet> rs, size_t live = 0);
   void attach_kv(id<MTLResidencySet> rs);
   void detach_kv();

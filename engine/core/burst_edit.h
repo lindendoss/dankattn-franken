@@ -205,8 +205,9 @@ struct BurstEdit {
   bool pred_apply = true;        // true = OpenAI `prediction` (single-file apply), false = `speculate_buffers` (working set)
   uint32_t hist_smin = 16;       // min streak before bursting from history (legacy: 48)
   uint32_t pred_smin = 4;        // min streak before bursting from explicit prediction
-  uint32_t fwd_win = 512;        // forward-cursor re-lock window in tokens
-  uint32_t max_cursor_age = 512; // keep cursor warm across edits up to this many tokens
+  uint32_t fwd_win = 1024;       // forward-cursor re-lock window in tokens (wide multi-hunk re-lock)
+  uint32_t max_cursor_age = 1024; // keep cursor warm across edits up to this many tokens
+  bool zero_rollback = false;    // true when engine commits prefix in-place (burst_prefix: zero re-feed penalty)
 
   static uint32_t bucket(uint32_t len) {
     return len <= 4 ? 0 : len <= 8 ? 1 : len <= 16 ? 2 : 3;
@@ -247,7 +248,7 @@ struct BurstEdit {
         cursor_pos = 0;  // bias initial match toward the top of the file in apply mode
       }
       cursor_age = 0;
-      burst_bet = 32;
+      burst_bet = (zero_rollback && apply_mode && pred.size() >= 128) ? 64u : 32u;
     }
   }
 
@@ -464,13 +465,21 @@ struct BurstEdit {
       good += accepted;
       bursts_seen++;
       clean_bursts++;
-      // Ramp conservatively past 64 rows so rollback re-feed cost stays bounded on multi-hunk edits:
-      // 32 -> 64 -> 96 -> 128 -> 256 only across consecutive 100%-clean bursts.
+      // Fast AIMD ramp for long-span copies (oMLX #6161):
+      // In zero-rollback prefix-commit mode (`burst_prefix`), ramp 32 -> 64 -> 128 -> max_rows
+      // across consecutive 100%-clean bursts; in rollback mode, keep conservative sizing so
+      // partial-accept re-feed stays bounded across multi-hunk edits.
       uint32_t next_bet = burst_bet;
-      if (burst_bet < 64u) next_bet = 64u;
-      else if (burst_bet < 96u) next_bet = 96u;
-      else if (clean_bursts >= 3u && burst_bet < 128u) next_bet = 128u;
-      else if (clean_bursts >= 5u) next_bet = max_rows;
+      if (zero_rollback) {
+        if (burst_bet < 64u) next_bet = 64u;
+        else if (burst_bet < 128u) next_bet = 128u;
+        else if (clean_bursts >= 2u) next_bet = max_rows;
+      } else {
+        if (burst_bet < 64u) next_bet = 64u;
+        else if (burst_bet < 96u) next_bet = 96u;
+        else if (clean_bursts >= 3u && burst_bet < 128u) next_bet = 128u;
+        else if (clean_bursts >= 5u) next_bet = max_rows;
+      }
       burst_bet = std::min<uint32_t>(max_rows, next_bet);
       cooldown = 0;
     } else if (accepted >= 8u) {

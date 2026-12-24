@@ -17,7 +17,8 @@ import json
 from tokenizers import Tokenizer
 
 from engine_frontend import (BadRequest, ModelOutputError, Splitter, effective_tools,
-                             normalize_messages, safe_template_kwargs)
+                             normalize_messages, parse_additional_tools, parse_tool_choice,
+                             safe_template_kwargs, template_tools)
 from qwen4_encoding import Qwen4ChatEncoder
 from qwen4_tools import CALL_CLOSE, CALL_OPEN, ToolCallError
 
@@ -117,12 +118,29 @@ class Qwen4Prompt:
         The returned message list is the exact view rendered by Qwen4ChatEncoder (including tool-result
         reordering), so media extraction stays aligned with emitted <|image_pad|> placeholders."""
         enable, effort, preserve = thinking_controls(body)
-        msgs = normalize_messages(body, keep_vision=keep_vision, object_arguments=True)
-        tools = prompt_tools(effective_tools(body)[0])
+        tc_mode, _ = parse_tool_choice(body)
+        extra_tools = prompt_tools(parse_additional_tools(body)) if (tc_mode != "none" and (body.get("tools") or [])) else []
+        msgs = normalize_messages(body, keep_vision=keep_vision, object_arguments=True, inject_additional_tools=False)
+        tools = prompt_tools(template_tools(body))
         try:
             norm_msgs = self.enc.normalize_messages(msgs, preserve_thinking=preserve)
             segs = self.enc.encode(norm_msgs, tools, add_generation_prompt=True, enable_thinking=enable,
                                    reasoning_effort=effort, preserve_thinking=preserve)
+            if extra_tools:
+                # Inject mid-conversation `<|im_start|>system` native `<tools>` block right before the final user turn
+                # so Tokens 0..turn_{k-1} stay 100% bit-identical (90-99% KV/GDN cache reuse, oMLX #6901) while Qwen4
+                # receives real special-token tool declarations!
+                insert_at = len(segs)
+                for idx in range(len(segs) - 1, -1, -1):
+                    if getattr(segs[idx], "allow_special", False) and segs[idx].text.startswith("<|im_start|>user"):
+                        insert_at = idx
+                        break
+                extra_norm = self.enc._normalize_tools(extra_tools)
+                extra_segs = []
+                self.enc._sp(extra_segs, "<|im_start|>system\n", "sys/role")
+                self.enc._render_tools_block(extra_segs, extra_norm)
+                self.enc._sp(extra_segs, "<|im_end|>\n", "sys/role")
+                segs = segs[:insert_at] + extra_segs + segs[insert_at:]
         except (ValueError, KeyError, TypeError, AttributeError) as e:
             raise BadRequest(f"messages: {e}")
         thinking = Qwen4ChatEncoder.normalize_thinking_controls(enable, effort) != "off"

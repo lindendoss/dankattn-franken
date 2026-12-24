@@ -42,11 +42,11 @@ from engine_frontend import BadRequest, ToolCallError
 CALL_OPEN, CALL_CLOSE = "﷐", "﷑"
 OPEN_TEXT, CLOSE_TEXT = "<tool_call>", "</tool_call>"
 
-_FUNC_RE = re.compile(r"\s*<function=(?P<name>[^>\n]*)>\r?\n(?P<body>.*?)(?:\r?\n)?</function>\s*\Z", re.S)
-_PARAM_OPEN_RE = re.compile(r"<parameter=(?P<key>[^>\n]*)>\r?\n")
-_PARAM_EMPTY_CLOSE_RE = re.compile(r"</parameter[0-9]*>(?:\r?\n|\Z)")
-_PARAM_CLOSE_RE = re.compile(r"\r?\n</parameter[0-9]*>(?:\r?\n|\Z)")
-_PARAM_NEXT_RE = re.compile(r"\r?\n(?=<parameter=)|\Z")
+_FUNC_RE = re.compile(r"\s*<function=(?P<name>[^>\n]*)>(?:\r?\n)?(?P<body>.*?)(?:\r?\n)?</function>\s*\Z", re.S)
+_PARAM_OPEN_RE = re.compile(r"[ \t]*<parameter=(?P<key>[^>\n]*)>(?:\r?\n)?")
+_PARAM_EMPTY_CLOSE_RE = re.compile(r"</parameter[0-9]*>[ \t]*(?:\r?\n|\Z)")
+_PARAM_CLOSE_RE = re.compile(r"(?:\r?\n)?</parameter[0-9]*>[ \t]*(?:\r?\n|\Z)")
+_PARAM_NEXT_RE = re.compile(r"(?:\r?\n)[ \t]*(?=<parameter[=\s]|<param=)|\Z")
 # complete calls, and (for streamed content) a trailing call that never closed
 STRIP_RE = re.compile(re.escape(CALL_OPEN) + r".*?(?:" + re.escape(CALL_CLOSE) + r"|\Z)", re.S)
 
@@ -159,49 +159,199 @@ def _properties(name: str, tools) -> dict:
     return {}
 
 
-def _parse_params(body: str) -> list[tuple[str, str]] | None:
-    """`<parameter=K>\\nV\\n</parameter>` blocks -> [(K, V)]; None if anything else is in the body."""
+def _required_string_param(name: str, tools) -> str | None:
+    """Return the sole required string parameter name if a tool has exactly one required string arg."""
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function") if isinstance(t.get("function"), dict) else t
+        if fn.get("name") != name:
+            continue
+        params = fn.get("parameters") or {}
+        req = params.get("required") or []
+        props = params.get("properties") or {}
+        if isinstance(req, list) and len(req) == 1 and isinstance(props, dict):
+            rk = str(req[0])
+            if _schema_type(props.get(rk)) == "string":
+                return rk
+    return None
+
+
+_ALT_PARAM_NAME_RE = re.compile(
+    r"""<parameter\s+name=["']?(?P<key>[A-Za-z0-9_.-]+)["']?\s*>(?:\r?\n)?(?P<val>.*?)(?:\r?\n)?</parameter[0-9]*>""",
+    re.S,
+)
+_ALT_PARAM_SHORT_RE = re.compile(
+    r"""<param=(?P<key>[^>\n]+)>(?:\r?\n)?(?P<val>.*?)(?:\r?\n)?</param(?:eter[0-9]*)?>""",
+    re.S,
+)
+_ALT_TAG_RE = re.compile(r"""<(?P<key>[A-Za-z0-9_.-]+)>(?:\r?\n)?(?P<val>.*?)(?:\r?\n)?</(?P=key)>""", re.S)
+_ABORTED_FUNC_STUB_RE = re.compile(r"""^\s*<function=[^>\n]+>\s*\Z""")
+_LEADING_FUNC_OR_THINK_RE = re.compile(r"""^(?:\s*(?:<function=[^>\n]*>|</?think>))+\s*""")
+_MISSING_GT_PARAM_RE = re.compile(
+    r"""^<parameter=(?P<key>[A-Za-z0-9_.-]+)[ \t]*\r?\n(?P<val>.*?)(?:\r?\n)?(?:</(?:parameter[0-9]*|(?P=key))>)?\s*\Z""",
+    re.S,
+)
+_ANON_PARAM_RE = re.compile(r"""^<parameter>(?:\r?\n)?(?P<val>.*?)(?:\r?\n)?</parameter[0-9]*>\s*\Z""", re.S)
+
+
+def _fallback_parse_params(
+    body: str,
+    schemas: dict | None = None,
+    single_req_str: str | None = None,
+) -> list[tuple[str, str]] | None:
+    cleaned = _LEADING_FUNC_OR_THINK_RE.sub("", body).strip()
+    if not cleaned:
+        return []
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return [(str(k), v if isinstance(v, str) else json.dumps(v)) for k, v in obj.items()]
+        except Exception:
+            pass
+    for pat in (_ALT_PARAM_NAME_RE, _ALT_PARAM_SHORT_RE):
+        hits = [(m.group("key").strip(), m.group("val")) for m in pat.finditer(cleaned)]
+        if hits:
+            return hits
+    m_ng = _MISSING_GT_PARAM_RE.match(cleaned)
+    if m_ng:
+        return [(m_ng.group("key").strip(), m_ng.group("val").strip())]
+    if schemas:
+        tag_hits = [
+            (m.group("key").strip(), m.group("val"))
+            for m in _ALT_TAG_RE.finditer(cleaned)
+            if m.group("key").strip() in schemas
+        ]
+        if tag_hits:
+            return tag_hits
+    if single_req_str:
+        m_anon = _ANON_PARAM_RE.match(cleaned)
+        if m_anon:
+            return [(single_req_str, m_anon.group("val").strip())]
+        stripped = re.sub(rf"^</?{re.escape(single_req_str)}>\s*", "", cleaned)
+        stripped = re.sub(rf"(?:\r?\n)?</(?:parameter[0-9]*|{re.escape(single_req_str)})>\s*\Z", "", stripped).strip()
+        if stripped and not stripped.startswith("<"):
+            return [(single_req_str, stripped)]
+    return None
+
+
+def _parse_params(
+    body: str,
+    *,
+    schemas: dict | None = None,
+    single_req_str: str | None = None,
+) -> list[tuple[str, str]] | None:
+    """`<parameter=K>\\nV\\n</parameter>` blocks -> [(K, V)]; resilient to stray text or JSON/XML fallback."""
     out, pos, n = [], 0, len(body)
     while True:
-        while pos < n and body[pos] in "\r\n":
+        while pos < n and body[pos] in " \t\r\n":
             pos += 1
         if pos >= n:
+            if not out:
+                fb = _fallback_parse_params(body, schemas, single_req_str)
+                if fb is not None:
+                    return fb
             return out
         m = _PARAM_OPEN_RE.match(body, pos)
         if m is None:
-            return None
+            # Skip any stray prose/whitespace before the next <parameter=...> block, while salvaging
+            # mixed alt-format tags (e.g. <parameter name="query">..., <param=query>..., <query>...</query>)
+            # instead of silently dropping trailing parameters after a valid first <parameter=...> block.
+            m = _PARAM_OPEN_RE.search(body, pos)
+            if m is None:
+                if out:
+                    fb_tail = _fallback_parse_params(body[pos:], schemas, single_req_str=None)
+                    if fb_tail:
+                        out.extend(fb_tail)
+                    return out
+                return _fallback_parse_params(body, schemas, single_req_str)
+            gap = body[pos:m.start()]
+            if gap.strip():
+                fb_gap = _fallback_parse_params(gap, schemas, single_req_str=None)
+                if fb_gap:
+                    out.extend(fb_gap)
+        key = m.group("key").strip()
+        # Recover inline `<parameter=query=VALUE</parameter>` typos instead of making `query=VALUE</parameter` the key
+        if "=" in key:
+            k_left, v_right = key.split("=", 1)
+            k_left = k_left.strip()
+            if k_left and ((schemas and k_left in schemas) or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", k_left)):
+                v_clean = re.sub(rf"</(?:parameter[0-9]*|{re.escape(k_left)})\s*\Z", "", v_right).strip()
+                out.append((k_left, v_clean))
+                pos = m.end()
+                continue
         start = m.end()
         empty_close = _PARAM_EMPTY_CLOSE_RE.match(body, start)
         if empty_close is not None:
-            out.append((m.group("key").strip(), ""))
+            out.append((key, ""))
             pos = empty_close.end()
             continue
-        if body.startswith("<parameter=", start):
-            out.append((m.group("key").strip(), ""))
+        if body.startswith(("<parameter=", "<parameter ", "<param="), start):
+            out.append((key, ""))
             pos = start
             continue
         close = _PARAM_CLOSE_RE.search(body, start)
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+            alt_close = re.search(rf"(?:\r?\n)?</{re.escape(key)}>[ \t]*(?:\r?\n|\Z)", body[start:])
+            if alt_close is not None:
+                alt_start = start + alt_close.start()
+                if close is None or alt_start < close.start():
+                    nxt = _PARAM_NEXT_RE.search(body, start)
+                    if alt_start <= nxt.start():
+                        out.append((key, body[start:alt_start]))
+                        pos = start + alt_close.end()
+                        continue
         nxt = _PARAM_NEXT_RE.search(body, start)
         # the value ends at its close tag, unless another parameter starts first (a missing close)
         if close is not None and close.start() <= nxt.start():
-            out.append((m.group("key").strip(), body[start:close.start()]))
+            out.append((key, body[start:close.start()]))
             pos = close.end()
         else:
-            out.append((m.group("key").strip(), body[start:nxt.start()]))
+            out.append((key, body[start:nxt.start()]))
             pos = nxt.end()
 
 
 def parse_call(inner: str, tools, validators=None) -> dict:
     m = _FUNC_RE.match(inner)
+    if m is None and "</function>" not in inner and "<function=" in inner:
+        m = _FUNC_RE.match(inner.rstrip() + "\n</function>")
     if m is None or not m.group("name").strip():
+        # Fallback: Qwen sometimes emits JSON {"name": "...", "arguments": {...}} inside <tool_call>
+        s_in = inner.strip()
+        if s_in.startswith("{") and s_in.endswith("}"):
+            try:
+                jobj = json.loads(s_in)
+                if isinstance(jobj, dict) and isinstance(jobj.get("name"), str) and jobj["name"].strip():
+                    fname = jobj["name"].strip()
+                    fargs = jobj.get("arguments") or {}
+                    if isinstance(fargs, str):
+                        fargs = json.loads(fargs)
+                    if isinstance(fargs, dict):
+                        arguments = json.dumps(fargs, ensure_ascii=False, allow_nan=False)
+                        return {"id": "call_" + uuid.uuid4().hex[:12], "type": "function",
+                                "function": {"name": fname, "arguments": arguments}}
+            except Exception:
+                pass
         raise ToolCallError("malformed_tool_call", "the model wrote a tool call without a readable <function=NAME> block")
     name = m.group("name").strip()
-    params = _parse_params(m.group("body"))
+    schemas = _properties(name, tools)
+    single_req_str = _required_string_param(name, tools)
+    params = _parse_params(m.group("body"), schemas=schemas, single_req_str=single_req_str)
     if params is None:
         raise ToolCallError("malformed_tool_call", f"tool call {name!r} has text outside its <parameter> blocks")
-    schemas = _properties(name, tools)
-    if any(not k for k, _ in params) or len({k for k, _ in params}) != len(params):
-        raise ToolCallError("malformed_tool_call", "empty or duplicate parameter name")
+    # Salvage empty or duplicate parameter names instead of crashing the turn with HTTP 500
+    params = [(k, v) for k, v in params if k]
+    dedup_params: dict[str, str] = {}
+    for k, v in params:
+        if k in dedup_params:
+            if k == "query" and v.strip() and v.strip() not in dedup_params[k]:
+                dedup_params[k] = f"{dedup_params[k]}, {v.strip()}"
+            elif v.strip():
+                dedup_params[k] = v
+        else:
+            dedup_params[k] = v
+    params = list(dedup_params.items())
     try:
         args = {k: decode_value(v, schemas.get(k)) for k, v in params}
         arguments = json.dumps(args, ensure_ascii=False, allow_nan=False)
@@ -223,6 +373,35 @@ def as_text(text: str) -> str:
     return text.replace(CALL_OPEN, OPEN_TEXT).replace(CALL_CLOSE, CLOSE_TEXT)
 
 
+def _parse_call_segments(blob: str, tools, validators=None, *, allow_unclosed: bool = False) -> list[dict]:
+    """Parse one call or multiple CALL_OPEN-separated calls, skipping aborted `<function=X>` stubs."""
+    segs = blob.split(CALL_OPEN) if CALL_OPEN in blob else [blob]
+    out: list[dict] = []
+    saw_stub = False
+    for seg in segs:
+        if not seg.strip():
+            continue
+        if CALL_OPEN in blob and _ABORTED_FUNC_STUB_RE.match(seg):
+            saw_stub = True
+            continue
+        cands = (seg, seg.rstrip() + "\n</function>") if allow_unclosed else (seg,)
+        parsed = None
+        last_exc: ToolCallError | None = None
+        for cand in cands:
+            try:
+                parsed = parse_call(cand, tools, validators)
+                break
+            except ToolCallError as exc:
+                last_exc = exc
+        if parsed is not None:
+            out.append(parsed)
+        elif not allow_unclosed and last_exc is not None:
+            raise last_exc
+    if saw_stub and not out and not allow_unclosed:
+        raise ToolCallError("malformed_tool_call", "the model wrote a tool call without a readable <function=NAME> block")
+    return out
+
+
 def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = False,
                   validators=None) -> tuple[str, list]:
     """Assistant content (with call markers) -> (content without calls, tool_calls)."""
@@ -235,19 +414,26 @@ def parse_content(text: str, tools, *, enabled: bool = True, truncated: bool = F
         i = text.find(CALL_OPEN, pos)
         stray = text.find(CALL_CLOSE, pos)
         if stray != -1 and (i == -1 or stray < i):
-            raise ToolCallError("malformed_tool_call", "the model closed a tool call it never opened")
+            parts.append(text[pos:stray])
+            pos = stray + 1
+            continue
         if i == -1:
             parts.append(text[pos:])
             break
         parts.append(text[pos:i])
         j = text.find(CALL_CLOSE, i + 1)
         if j == -1:
-            if truncated:  # cut by max_tokens: keep what came before it, finish_reason stays "length"
+            # Salvage valid <function=...> block(s) when the model omitted the closing </tool_call> token
+            tail = text[i + 1:]
+            salvaged = _parse_call_segments(tail, tools, validators, allow_unclosed=True)
+            if salvaged:
+                calls.extend(salvaged)
+                break
+            if truncated or calls or "".join(parts).strip():
                 break
             raise ToolCallError("incomplete_tool_call", "the model ended its turn inside an unfinished tool call")
-        if CALL_OPEN in text[i + 1:j]:
-            raise ToolCallError("malformed_tool_call", "the model opened a tool call inside another")
-        calls.append(parse_call(text[i + 1:j], tools, validators))
+        inner = text[i + 1:j]
+        calls.extend(_parse_call_segments(inner, tools, validators, allow_unclosed=False))
         pos = j + 1
     # SSE has already sent the prose preceding the first call verbatim.
     return "".join(parts), calls

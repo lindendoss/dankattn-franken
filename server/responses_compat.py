@@ -137,15 +137,15 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
         if k in body and body[k] is not None:
             oai[k] = body[k]
 
-    if body.get("tools"):
-        oai_tools = []
-        for t in body["tools"]:
+    def _norm_resp_tools(raw_list):
+        out_t = []
+        for t in (raw_list or []):
             if not isinstance(t, dict):
                 continue
             if t.get("type") == "function" and "function" in t and isinstance(t["function"], dict):
-                oai_tools.append(t)
+                out_t.append(t)
             elif t.get("type") == "function":
-                oai_tools.append({
+                out_t.append({
                     "type": "function",
                     "function": {
                         "name": t.get("name", ""),
@@ -154,8 +154,16 @@ def responses_to_chat(body: dict, default_model: str) -> dict:
                         **({"strict": True} if t.get("strict") is True else {}),
                     },
                 })
+        return out_t
+
+    if body.get("tools"):
+        oai_tools = _norm_resp_tools(body["tools"])
         if oai_tools:
             oai["tools"] = oai_tools
+    if body.get("additional_tools"):
+        oai_extra = _norm_resp_tools(body["additional_tools"])
+        if oai_extra:
+            oai["additional_tools"] = oai_extra
 
     tc = body.get("tool_choice")
     if tc is not None:

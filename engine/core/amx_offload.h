@@ -140,34 +140,48 @@ struct AmxOffload {
   }
 
   // Multi-core DankAttn 16x32 frag-layout (BF16 or FP16) [M, K] rows [row0 .. row0+B) -> AMX-32 panels [B/32, K, 32] FP16
+  // Handles both 16-aligned and unaligned row0 (stitches across adjacent 16-row frag blocks cleanly).
   static void pack_frag_to_amx32(const uint16_t* src, __fp16* dst, uint32_t row0, uint32_t B, uint32_t K, bool is_fp16) {
     const uint32_t nMB = B >> 5u;
     const uint32_t kBlks = K >> 5u;
+    const uint32_t rem = row0 & 15u;
     dispatch_apply(nMB, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t bm) {
       __fp16* panel = dst + bm * size_t(K) * 32u;
       for (uint32_t half16 = 0; half16 < 2u; ++half16) {
         const uint32_t rb = (row0 >> 4u) + uint32_t(bm) * 2u + half16;
         const uint32_t rOff = half16 * 16u;
         for (uint32_t kb = 0; kb < kBlks; ++kb) {
-          const uint16_t* blk = src + (size_t(rb) * kBlks + kb) * 512u;
+          const uint16_t* blk0 = src + (size_t(rb) * kBlks + kb) * 512u;
+          const uint16_t* blk1 = rem ? (src + (size_t(rb + 1u) * kBlks + kb) * 512u) : nullptr;
           const uint32_t kBase = kb * 32u;
           for (uint32_t tid = 0; tid < 128u; ++tid) {
             const uint32_t l = tid >> 2u;
             const uint32_t q = tid & 3u;
             const uint32_t mm = ((l >> 1u) & 3u) | (((l >> 4u) & 1u) << 2u) | ((q & 1u) << 3u);
             const uint32_t kk = ((l & 1u) << 2u) | (((l >> 3u) & 1u) << 3u) | ((q >> 1u) << 4u);
-            const uint16_t* v4 = blk + tid * 4u;
+            const uint16_t* v4;
+            uint32_t dm;
+            if (rem == 0u) {
+              v4 = blk0 + tid * 4u;
+              dm = mm;
+            } else if (mm >= rem) {
+              v4 = blk0 + tid * 4u;
+              dm = mm - rem;
+            } else {
+              v4 = blk1 + tid * 4u;
+              dm = 16u - rem + mm;
+            }
             if (is_fp16) {
               const __fp16* h4 = (const __fp16*)v4;
-              panel[size_t(kBase + kk + 0u) * 32u + rOff + mm] = h4[0];
-              panel[size_t(kBase + kk + 1u) * 32u + rOff + mm] = h4[1];
-              panel[size_t(kBase + kk + 2u) * 32u + rOff + mm] = h4[2];
-              panel[size_t(kBase + kk + 3u) * 32u + rOff + mm] = h4[3];
+              panel[size_t(kBase + kk + 0u) * 32u + rOff + dm] = h4[0];
+              panel[size_t(kBase + kk + 1u) * 32u + rOff + dm] = h4[1];
+              panel[size_t(kBase + kk + 2u) * 32u + rOff + dm] = h4[2];
+              panel[size_t(kBase + kk + 3u) * 32u + rOff + dm] = h4[3];
             } else {
-              panel[size_t(kBase + kk + 0u) * 32u + rOff + mm] = (__fp16)bf16_to_f32(v4[0]);
-              panel[size_t(kBase + kk + 1u) * 32u + rOff + mm] = (__fp16)bf16_to_f32(v4[1]);
-              panel[size_t(kBase + kk + 2u) * 32u + rOff + mm] = (__fp16)bf16_to_f32(v4[2]);
-              panel[size_t(kBase + kk + 3u) * 32u + rOff + mm] = (__fp16)bf16_to_f32(v4[3]);
+              panel[size_t(kBase + kk + 0u) * 32u + rOff + dm] = (__fp16)bf16_to_f32(v4[0]);
+              panel[size_t(kBase + kk + 1u) * 32u + rOff + dm] = (__fp16)bf16_to_f32(v4[1]);
+              panel[size_t(kBase + kk + 2u) * 32u + rOff + dm] = (__fp16)bf16_to_f32(v4[2]);
+              panel[size_t(kBase + kk + 3u) * 32u + rOff + dm] = (__fp16)bf16_to_f32(v4[3]);
             }
           }
         }

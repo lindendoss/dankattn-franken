@@ -84,6 +84,59 @@ def make_jinja_env():
     return env
 
 
+def parse_additional_tools(body):
+    """Validate optional mid-conversation `additional_tools` (oMLX #6901).
+
+    These are appended at the tail of the conversation instead of mutating Token-0 `tools`,
+    preserving ~97-99% KV/GDN prefix-cache reuse while still enabling full tool-call parsing & grammar.
+    """
+    extra = body.get("additional_tools")
+    if extra is None:
+        return []
+    if not isinstance(extra, list) or any(
+            not isinstance(t, dict) or not isinstance(t.get("function", {}), dict) for t in extra):
+        raise BadRequest("additional_tools must be a list of tool definitions")
+    base_names = {
+        (t.get("function") or {}).get("name")
+        for t in (body.get("tools") or [])
+        if isinstance(t, dict) and isinstance(t.get("function"), dict)
+    }
+    out = []
+    seen = set(base_names)
+    for t in extra:
+        name = (t.get("function") or {}).get("name")
+        if name and name in seen:
+            continue
+        if name:
+            seen.add(name)
+        out.append(t)
+    return out
+
+
+def format_additional_tools_note(extra_tools) -> str:
+    """Render compact, deterministic mid-conversation tool declarations for tail injection."""
+    if not extra_tools:
+        return ""
+    specs = []
+    for t in extra_tools:
+        fn = t.get("function") if isinstance(t, dict) else None
+        if not isinstance(fn, dict):
+            continue
+        clean_fn = {k: v for k, v in fn.items() if k != "strict"}
+        specs.append({"type": t.get("type", "function"), "function": clean_fn})
+    if not specs:
+        return ""
+    body_json = "\n".join(json.dumps(s, ensure_ascii=False, separators=(",", ":")) for s in specs)
+    names = ", ".join(s["function"].get("name", "") for s in specs if s["function"].get("name"))
+    return (
+        "\n\n<tools>\n"
+        f"{body_json}\n"
+        "</tools>\n"
+        f"You now ALSO have access to these newly enabled functions ({names}). "
+        "Invoke them directly with <tool_call><function=NAME><parameter=ARG>VALUE</parameter></function></tool_call> when appropriate."
+    )
+
+
 def parse_tool_choice(body):
     """Parse and validate OpenAI `tool_choice` into (mode, forced_name).
 
@@ -94,12 +147,14 @@ def parse_tool_choice(body):
     if not isinstance(tools, list) or any(
             not isinstance(t, dict) or not isinstance(t.get("function", {}), dict) for t in tools):
         raise BadRequest("tools must be a list of tool definitions")
+    extra_tools = parse_additional_tools(body)
+    all_tools = list(tools) + extra_tools
     if tc is None or tc == "auto":
         return "auto", None
     if tc == "none":
         return "none", None
     if tc == "required":
-        if not tools:
+        if not all_tools:
             raise BadRequest("tool_choice='required' requires non-empty tools")
         return "required", None
     if isinstance(tc, dict) and tc.get("type") == "function":
@@ -110,7 +165,7 @@ def parse_tool_choice(body):
         name = name.strip()
         avail = {
             (t.get("function") or {}).get("name")
-            for t in tools
+            for t in all_tools
             if isinstance(t, dict) and t.get("type") == "function"
         }
         if name not in avail:
@@ -196,13 +251,25 @@ def parse_prediction(body, tok):
     if not texts:
         return None
 
-    # If JSON output is requested, also index the JSON-escaped string view so
-    # escaped code inside JSON fields matches during burst verification.
+    # Shadow-view suffix drafting (suffix-automaton-shadow-view-drafting):
+    # 1) When JSON output OR tool calls are requested, index JSON-escaped views so write_file / JSON
+    #    fields hit the burst verifier verbatim.
+    # 2) For multi-line code/text buffers (<= 32 KB), also index a unified-diff ('+'-prefixed) view
+    #    so diff-format edits lock onto the burst verifier with zero extra GPU FLOPs.
     rf = body.get("response_format")
-    want_json_view = isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")
+    want_json_view = (isinstance(rf, dict) and rf.get("type") in ("json_object", "json_schema")) or bool(body.get("tools"))
+    base_texts = list(texts)
     if want_json_view:
-        escaped = [json.dumps(t, ensure_ascii=False)[1:-1] for t in texts]
-        texts.extend(e for e, t in zip(escaped, texts) if e != t)
+        for t in base_texts:
+            if len(t) <= 65536:
+                e = json.dumps(t, ensure_ascii=False)[1:-1]
+                if e != t:
+                    texts.append(e)
+    for t in base_texts:
+        if "\n" in t and len(t) <= 32768:
+            diff_v = "\n".join("+" + ln for ln in t.splitlines())
+            if diff_v != t:
+                texts.append(diff_v)
 
     out = []
     for t in texts:
@@ -221,9 +288,11 @@ def parse_prediction(body, tok):
 
 
 def effective_tools(body):
-    """Return (tools_for_template, use_tools, mode, forced_name) honoring `tool_choice`."""
+    """Return (all_callable_tools, use_tools, mode, forced_name) honoring `tool_choice` and `additional_tools`."""
     mode, forced_name = parse_tool_choice(body)
-    tools = body.get("tools")
+    base_tools = list(body.get("tools") or [])
+    extra_tools = parse_additional_tools(body)
+    tools = base_tools + extra_tools
     if not tools or mode == "none":
         return None, False, mode, None
     if mode == "function":
@@ -233,6 +302,25 @@ def effective_tools(body):
         ]
         return filtered, True, mode, forced_name
     return tools, True, mode, None
+
+
+def template_tools(body):
+    """Return ONLY Token-0 `tools` for the chat template header so `additional_tools` never breaks KV prefix cache."""
+    mode, forced_name = parse_tool_choice(body)
+    base_tools = body.get("tools") or []
+    extra_tools = parse_additional_tools(body)
+    if mode == "none" or (not base_tools and not extra_tools):
+        return None
+    if not base_tools:
+        # No Token-0 tools existed yet, so render additional_tools normally in the header (no prior tool prefix to break).
+        if mode == "function":
+            return [t for t in extra_tools if isinstance(t, dict) and (t.get("function") or {}).get("name") == forced_name]
+        return extra_tools
+    if mode == "function":
+        in_base = [t for t in base_tools if isinstance(t, dict) and (t.get("function") or {}).get("name") == forced_name]
+        # Keep Token-0 tools intact even when forcing an additional_tool so prefix stays cached!
+        return in_base if (in_base and not extra_tools) else base_tools
+    return base_tools
 
 
 def parse_stream_options(body) -> str:
@@ -277,7 +365,7 @@ def parse_logit_bias(body):
     return tuple(out)
 
 
-def normalize_messages(body, keep_vision=False, *, object_arguments=False):
+def normalize_messages(body, keep_vision=False, *, object_arguments=False, inject_additional_tools=True):
     msgs = []
     rf = parse_response_format(body)
     hints = []
@@ -336,6 +424,21 @@ def normalize_messages(body, keep_vision=False, *, object_arguments=False):
             msgs[0] = dict(msgs[0], content=msgs[0]["content"] + "\n\n" + hint)
         else:
             msgs.insert(0, {"role": "system", "content": hint})
+    # Tail-inject `additional_tools` when base `tools` already established a cached Token-0 prefix (oMLX #6901).
+    if inject_additional_tools and tc_mode != "none" and (body.get("tools") or []):
+        extra_tools = parse_additional_tools(body)
+        if extra_tools:
+            note = format_additional_tools_note(extra_tools)
+            if note and msgs:
+                last = dict(msgs[-1])
+                if isinstance(last.get("content"), str):
+                    last["content"] = last["content"] + note
+                    msgs[-1] = last
+                elif isinstance(last.get("content"), list):
+                    last["content"] = list(last["content"]) + [{"type": "text", "text": note}]
+                    msgs[-1] = last
+                else:
+                    msgs.append({"role": "user", "content": note.strip()})
     return msgs
 
 
@@ -900,7 +1003,7 @@ class EngineProc:
                group=None, think_budget=0, strict=False, min_p=None, extra_stops=(),
                vision_imgs=None, fpr_suffixes=None, constrained=False, top_logprobs=None,
                penalties=None, prediction=None, prediction_workset=False,
-               minds=None, loop_depth=0, *, foreground=True):
+               minds=None, loop_depth=0, dyn_temp=None, *, foreground=True):
         self.ensure_awake()
         rid = next(self.rids)
         stops = list(self.default_stops)
@@ -924,6 +1027,7 @@ class EngineProc:
             | (512 if pred_arg else 0)
             | (1024 if (pred_arg and prediction_workset) else 0)
             | (32768 if loop_depth == 2 else (65536 if loop_depth == 1 else 0))
+            | (131072 if dyn_temp is True else (262144 if dyn_temp is False else 0))
         )
         pen_arg = penalties if has_pen else None
         if minds is not None:

@@ -196,7 +196,7 @@ static inline void epi2_regs(thread const float* r2, uint nb, uint Mloc, uint ro
       const float p_other = simd_shuffle_xor(p, 8);
       if (m < Mloc && s_bit == 0) {
         const float s = (p + p_other) * 0.25f;
-        e2[size_t(row0 + m) * a.H + c] = s;
+        if (a.R) e2[size_t(row0 + m) * a.H + c] = s;
         e0[frag_off(row0 + m, c, a.H)] = act_t(s);
       }
     }

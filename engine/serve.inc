@@ -64,7 +64,7 @@ static dankattn::GpuSampler& gpu_sampler() { static dankattn::GpuSampler gs; ret
 // shared by Qwen4 packs with distinct v3 fingerprints. See docs/install.md for retention and cleanup.
 // Supports non-blocking async save/load while pool lanes decode concurrently.
 struct PrefixCache : dankattn::pcache::AsyncCache {
-  static constexpr uint32_t PC_MIN = 4096, PC_GAIN = 1024;
+  static constexpr uint32_t PC_MIN = 2048, PC_GAIN = 1024;
   uint64_t fp = 0;
   double last_load_ms = 0.0;
   uint32_t last_load_pos = 0;
@@ -311,6 +311,72 @@ static bool observe_only(const Req& q) {
   return (q.flags & EXACT_FLAGS) == 128u && q.top_k <= 64;
 }
 
+static constexpr uint32_t FLAG_DYN_TEMP_ON  = 131072u;
+static constexpr uint32_t FLAG_DYN_TEMP_OFF = 262144u;
+
+struct DynTempCfg {
+  bool enabled = false;
+  bool answer_only = true;
+  bool thermal_kick = true;
+  float min_temp = 0.15f;
+  float think_temp = 0.90f;
+  float h_lo = 0.15f;
+  float h_hi = 1.80f;
+  float v_damp = 0.20f;
+  float kick_boost = 0.35f;
+  uint32_t kick_run = 12u;
+};
+
+static const DynTempCfg& dyn_temp_cfg() {
+  static const DynTempCfg cfg = [] {
+    DynTempCfg c;
+    auto ef = [](const char* k, float d) { const char* s = getenv(k); return (s && *s) ? float(atof(s)) : d; };
+    c.enabled = dankattn::env_b("DANKATTN_DYN_TEMP", false);
+    c.answer_only = dankattn::env_b("DANKATTN_DYN_ANSWER_ONLY", true);
+    c.thermal_kick = dankattn::env_b("DANKATTN_THERMAL_KICK", true);
+    c.min_temp = std::max(0.05f, ef("DANKATTN_DYN_TEMP_MIN", 0.15f));
+    c.think_temp = ef("DANKATTN_THINK_TEMP", 0.90f);
+    c.h_lo = ef("DANKATTN_DYN_H_LO", 0.15f);
+    c.h_hi = ef("DANKATTN_DYN_H_HI", 1.80f);
+    c.v_damp = ef("DANKATTN_DYN_V_DAMP", 0.20f);
+    c.kick_boost = ef("DANKATTN_THERMAL_KICK_BOOST", 0.35f);
+    const char* kr = getenv("DANKATTN_THERMAL_KICK_RUN");
+    if (kr && *kr) c.kick_run = std::max(4u, uint32_t(atoi(kr)));
+    return c;
+  }();
+  return cfg;
+}
+
+// Qwunner hybrid_ans_dyn + Thermal-Kick controller (0-ULP no-op when q.temp <= 0 or disabled)
+static void apply_dyn_sampling(qwen::Model& m, const Req& q, bool in_think, uint32_t max_rep_run) {
+  const auto& c = dyn_temp_cfg();
+  m.dyn_h_lo = c.h_lo;
+  m.dyn_h_hi = c.h_hi;
+  m.dyn_v_damp = c.v_damp;
+  if (q.temp <= 0.0f) {
+    m.temp = q.temp;
+    m.dyn_temp_min = 0.0f;
+    return;
+  }
+  const bool dyn_on = (q.flags & FLAG_DYN_TEMP_ON) ? true
+                    : (q.flags & FLAG_DYN_TEMP_OFF) ? false
+                    : c.enabled;
+  // Split thinking/answer temp: explore inside <think> when caller allows creative temp (>= 0.35),
+  // then switch to cooler answer temp + (H,V) dynamic floor after </think>.
+  float base_t = q.temp;
+  if (dyn_on && in_think && c.think_temp > 0.0f && q.temp >= 0.35f) {
+    base_t = c.think_temp;
+  }
+  // Thermal-Kick Loop Breaker: gently kick temperature when early repetition onset is detected.
+  if (dyn_on && c.thermal_kick && max_rep_run >= c.kick_run) {
+    m.temp = std::min(1.5f, base_t + c.kick_boost);
+    m.dyn_temp_min = 0.0f;
+    return;
+  }
+  m.temp = base_t;
+  m.dyn_temp_min = (dyn_on && (!c.answer_only || !in_think) && base_t > c.min_temp) ? c.min_temp : 0.0f;
+}
+
 void set_sampling(qwen::Model& m, const Req& q) {
   m.temp = q.temp;
   m.top_p = q.top_p;
@@ -319,6 +385,7 @@ void set_sampling(qwen::Model& m, const Req& q) {
   m.sample_seed = q.seed;
   m.stop_ids = q.stops;
   m.tol_off = q.flags & 8;
+  apply_dyn_sampling(m, q, (q.flags & 4u) != 0u, 0u);
 }
 
 // Bring m to a start of `prefix` without feeding: keep what it holds when that is a prefix, else resume
@@ -726,6 +793,7 @@ struct Server {
     const bool stop = r.force.empty() && (r.x == lanes[0]->eos ||
                       std::find(r.q->stops.begin(), r.q->stops.end(), r.x) != r.q->stops.end());
     if (!stop && r.guard.push(r.x, loop_guard_lim)) { r.looped = true; r.n++; return false; }
+    apply_dyn_sampling(*lanes[r.lane], *r.q, r.th.on, r.guard.max_run());
     return !(stop || ++r.n >= r.max_new || r.q->cancel);
   }
   void finish_run(Run& r) {
@@ -818,6 +886,7 @@ struct Server {
           if (!stop && r.guard.push(t, loop_guard_lim)) { r.looped = true; r.n++; on = false; break; }
           if (stop || ++r.n >= r.max_new || r.q->cancel) on = false;
         }
+        if (on) apply_dyn_sampling(*lanes[r.lane], *r.q, r.th.on, r.guard.max_run());
         if (!on) done.push_back(&r);
         else if (!r.force.empty()) forcing.push_back(&r);
       }
@@ -839,7 +908,7 @@ struct Server {
     r->max_new = dankattn::plan::make(*q, (q->flags & 2) ? base_cap : lanes[k]->cap).output;
     qwen::Model& m = *lanes[k];
     // Reserve before building any batched lane views, including lookahead.
-    if (m.elastic)
+    if (m.elastic || m.lazy_kv)
       m.ensure_kv_cap(std::min<size_t>(m.cap, q->ids.size() + r->max_new + qwen::MAXM));
     set_sampling(m, *q);
     qwen::SpecStats st;
@@ -868,6 +937,30 @@ struct Server {
       };
       for (auto& l : lanes) consider(*l);
       for (auto& s : slots) consider(*s);
+    }
+    // Splash 1.9.0 (1ec61a97): Before evicting a warm pool lane whose conversation would be lost,
+    // spill its KV+GDN state to SSD prefix cache, and restore from SSD if a longer cached prefix exists!
+    const bool ssd_lane_cache = pcache().on && q->imgs.empty() && !pcache().saving.load() && !pcache().loading.load();
+    if (ssd_lane_cache) {
+      uint32_t keep_ssd = 0;
+      std::string ssd_path;
+      const int ssd_e = pcache().best(head, &keep_ssd, &ssd_path);
+      const size_t best_mem = std::max(own, (donor && dp >= own + qwen::Model::CKPT) ? dp : size_t(0));
+      const bool do_ssd_restore = ssd_e >= 0 && keep_ssd > best_mem + PrefixCache::PC_GAIN &&
+                                  keep_ssd + 8 <= m.cap && keep_ssd <= m.loan_limit;
+      const bool evicting_warm = m.pos >= PrefixCache::PC_MIN &&
+                                 (do_ssd_restore || (donor && dp >= own + qwen::Model::CKPT) || m.pos > own + PrefixCache::PC_MIN);
+      if (evicting_warm) {
+        pcache().save(m, do_ssd_restore ? ssd_path : "", /*async=*/false);
+      }
+      if (do_ssd_restore) {
+        std::string load_path;
+        uint32_t keep2 = 0;
+        if (pcache().best(head, &keep2, &load_path) >= 0 && keep2 <= m.cap && keep2 <= m.loan_limit &&
+            pcache().start_load(m, load_path, q->rid, uint32_t(own), keep2, /*async=*/false)) {
+          donor = nullptr;  // SSD already restored a longer prefix than any in-memory donor
+        }
+      }
     }
     if (donor && dp >= own + qwen::Model::CKPT) {
       const auto tf = std::chrono::steady_clock::now();
@@ -1002,10 +1095,12 @@ struct Server {
       r.skipped_df2 = m.has_df2 && !m.df2_lane_ok();
     }
   }
-  // Avoid a long prefill dispatch between every pair of foreground tokens.
-  // Give a cold worker a bounded share even during an unbroken reply.
+  // Splash 1.9.0 (dbdc9fe0 + 3535c574): Dynamic --decode-gap measured-cost prefill slicing
+  // with >= 512-row ANE-aligned contended floor so active streams never stall > decode_gap_ms
+  // and prefill never fragments into tiny sub-512 micro-chunks that starve GPU/ANE.
   uint32_t decode_turns = 0;
   bool skipped_oldest = false;
+  double ema_pf_ms_per_tok = 0.30;  // ~3,333 tok/s seed on M5 Pro; adapts live from measured chunks
   void prefill_one_chunk() {
     auto oldest = runs.end(), warm = runs.end();
     for (auto p = runs.begin(); p != runs.end(); ++p) {
@@ -1030,7 +1125,17 @@ struct Server {
     Run& r = **it;
     uint32_t n_dec = in_slot ? 1u : 0u;
     for (const auto& rp : runs) if (!rp->prefilling()) n_dec++;
+    static const double decode_gap_ms = []() {
+      const char* e = getenv("DANKATTN_DECODE_GAP_MS");
+      return e ? std::max(0.0, atof(e)) : 500.0;
+    }();
     uint32_t lim = dankattn::sched::adaptive_pf_chunk(qwen::MP, pf_dec_chunk, 64u, n_dec);
+    if (n_dec > 0 && decode_gap_ms > 0.0) {
+      const uint32_t min_contended = 512u;  // Splash 3535c574: keep >= 512 rows per contended prefill unit
+      const double raw_rows = decode_gap_ms / std::max(0.05, ema_pf_ms_per_tok);
+      const uint32_t aligned = std::max(min_contended, (uint32_t(raw_rows) / 128u) * 128u);
+      lim = std::min<uint32_t>(qwen::MP, aligned);
+    }
     if (lending && lanes[r.lane]->cap > base_cap && n_dec) {
       if (++decode_turns < (it == warm ? 2u : in_slot ? 8u : 4u)) return;
       lim = std::min(lim, in_slot && it != warm ? 512u : 1024u);
@@ -1057,8 +1162,15 @@ struct Server {
     qwen::SpecStats st;
     static const bool ahead = dankattn::env_b("DANKATTN_PF_AHEAD", false);
     auto* ple = ahead && match && m.ngram ? &r.ple : nullptr;
+    auto update_pf_ema = [&](double ms, size_t ntoks) {
+      if (ms > 1.0 && ntoks >= 128) {
+        const double rate = ms / double(ntoks);
+        ema_pf_ms_per_tok = 0.7 * ema_pf_ms_per_tok + 0.3 * std::clamp(rate, 0.05, 5.0);
+      }
+    };
     if (r.exact && !r.prefilling()) {
       const size_t off = prefill_full(m, *r.q, chunk, st, ple);
+      update_pf_ema(st.prefill_ms, chunk.size());
       r.pre_ms += float(st.prefill_ms);
       if (!exact_sample_and_emit(r, off)) {
         finish_run(r);
@@ -1167,6 +1279,8 @@ struct Server {
       if (!lane_busy(i) && (k < 0 || lane_used[i] < lane_used[size_t(k)])) k = int(i);
     if (k < 0 || !fits_lane(q, base_cap) || P + 9 + lane_min_out > base_cap) return false;
     qwen::Model& L = *lanes[size_t(k)];
+    if (L.elastic || L.lazy_kv)
+      L.ensure_kv_cap(std::min<size_t>(L.cap, P + max_new + qwen::MAXM));
     const auto tf = std::chrono::steady_clock::now();
     L.fork_from(m);
     L.set_vision({});
@@ -1308,6 +1422,11 @@ struct Server {
         std::string load_path;
         uint32_t keep2 = 0;
         if (pcache().best(q.ids, &keep2, &load_path) >= 0) pcache().start_load(m, load_path, q.rid, c0, keep2, /*async=*/false);
+      } else if (m.lazy_kv && m.kv_cap >= m.kv_init_cap * 2u && c0 < m.kv_init_cap &&
+                 q.ids.size() + max_new + 64u <= m.kv_init_cap) {
+        // Reclaim oversized 128K-262K KV buffers immediately when switching to a short conversation (oMLX #6419).
+        if (c0 == 0 || !m.restore_ckpt(c0)) m.reset();
+        else m.shrink_kv_if_oversized(q.ids.size() + max_new);
       }
     }
     const bool refill_df2 = borrow_vision_text(m, q);
@@ -1381,6 +1500,7 @@ struct Server {
       if (q.cancel || dankattn::sched::is_stop_token(m.eos, q, t)) return false;
       if (th.spent(t)) { spent = true; return false; }
       if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
+      apply_dyn_sampling(m, q, th.on, guard.max_run());
       ensure_prediction();
       return true;
     };
@@ -1417,11 +1537,13 @@ struct Server {
       p2.insert(p2.end(), q.force.begin(), q.force.end());
       for (uint32_t t : q.force) say(t);
       n += uint32_t(q.force.size());
+      apply_dyn_sampling(m, q, false, guard.max_run());
       qwen::SpecStats st2;
       n += m.generate(p2, max_new - n, q.flags & 1, [&](uint32_t t) {
         say(t);
         if (q.cancel || std::find(q.stops.begin(), q.stops.end(), t) != q.stops.end()) return false;
         if (guard.push(t, loop_guard_lim)) { looped = true; return false; }
+        apply_dyn_sampling(m, q, false, guard.max_run());
         ensure_prediction();
         return true;
       }, &st2);
@@ -1486,6 +1608,9 @@ struct Server {
     size_t P = g[0]->ids.size() - 1;
     for (auto& q : g) P = std::min({P, q->ids.size() - 1, common(q->ids, g[0]->ids)});
     const auto t0 = std::chrono::steady_clock::now();
+    for (uint32_t k = 0; k < N; k++) {
+      if (lanes[k]->elastic || lanes[k]->lazy_kv) lanes[k]->ensure_kv_cap(cap);
+    }
     qwen::Model& drv = *lanes[0];
     drv.set_vision({});
     set_sampling(drv, *g[0]);  // shared prefix uses lane 0
@@ -1654,6 +1779,7 @@ struct Server {
     auto& in = inbox_state();
     std::deque<ReqP> slot_q, lane_q;
     Pending pending;
+    auto last_activity = std::chrono::steady_clock::now();
     auto drop = [](const ReqP& q) { cancel_queued(*q); forget(q->rid); };
     // Hold later arrivals in the inbox once a request needs the full slot.
     // Trees also drain active lanes before taking over their shared scratch.
@@ -1672,7 +1798,34 @@ struct Server {
         std::unique_lock<std::mutex> lk(in.mu);
         if (wait) {
           const bool busy = !runs.empty() || !slot_q.empty() || !lane_q.empty() || ready_group(pending) != pending.end();
-          if (in.queue.empty() && !busy && !in.closed) in.cv.wait_for(lk, std::chrono::seconds(pending.empty() ? 3600 : 1));
+          if (busy || !in.queue.empty()) last_activity = std::chrono::steady_clock::now();
+          if (in.queue.empty() && !busy && !in.closed) {
+            static const long shrink_idle_s = getenv("DANKATTN_KV_SHRINK_IDLE_S") ? atol(getenv("DANKATTN_KV_SHRINK_IDLE_S")) : 90L;
+            bool any_oversized = false;
+            if (shrink_idle_s > 0) {
+              for (auto& sl : slots) if (sl->lazy_kv && sl->kv_cap >= sl->kv_init_cap * 2u) any_oversized = true;
+              for (auto& ln : lanes) if (ln->lazy_kv && ln->kv_cap >= ln->kv_init_cap * 2u) any_oversized = true;
+            }
+            const long wait_s = !pending.empty() ? 1L : (any_oversized ? std::min(shrink_idle_s, 15L) : 3600L);
+            const auto st_wait = in.cv.wait_for(lk, std::chrono::seconds(wait_s));
+            if (st_wait == std::cv_status::timeout && any_oversized && in.queue.empty() && !in.closed) {
+              const auto now = std::chrono::steady_clock::now();
+              if (std::chrono::duration_cast<std::chrono::seconds>(now - last_activity).count() >= shrink_idle_s) {
+                lk.unlock();
+                if (!slots.empty() && slots[0]->lazy_kv && slots[0]->kv_cap >= slots[0]->kv_init_cap * 2u &&
+                    !pcache().saving.load() && !pcache().loading.load()) {
+                  if (pcache().on && slots[0]->pos >= PrefixCache::PC_MIN && slots[0]->vspans.empty()) {
+                    pcache().save(*slots[0], "", /*async=*/false);
+                  }
+                  slots[0]->reset();
+                }
+                for (auto& ln : lanes) {
+                  if (ln->lazy_kv && ln->kv_cap >= ln->kv_init_cap * 2u) ln->reset();
+                }
+                lk.lock();
+              }
+            }
+          }
           if (in.closed && in.queue.empty() && !busy) return false;
         }
         for (auto& q : in.queue) {

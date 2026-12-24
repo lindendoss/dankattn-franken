@@ -33,6 +33,7 @@ struct Df2Width {
 // so a different fixed cost or a run at constant width cannot bias the slope.
 struct Df2RowCost {
   static constexpr double prior = (15.40 - 9.09) / 12.0;
+  double prior_slope = prior;
   double weight = 0, rows_mean = 0, ms_mean = 0, variance = 0, covariance = 0;
 
   void observe(uint32_t rows, double ms) {
@@ -47,8 +48,9 @@ struct Df2RowCost {
 
   double price(double tokens_per_ms) const {
     // Regularize by the width variance of one pair of 4/16-row samples.
-    const double slope = (covariance + 72 * prior) / (variance + 72);
-    return tokens_per_ms * std::clamp(slope, prior / 2, prior * 2);
+    const double p = prior_slope > 0 ? prior_slope : prior;
+    const double slope = (covariance + 72 * p) / (variance + 72);
+    return tokens_per_ms * std::clamp(slope, p / 2, p * 2);
   }
 
   // Each additional row earns the probability of reaching and accepting

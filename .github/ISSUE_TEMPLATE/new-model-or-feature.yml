@@ -1,0 +1,44 @@
+name: New model or feature proposal
+description: Discuss a model, pack, quantization format or feature before writing code
+title: "[Proposal] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [how support changes](https://github.com/Dankpaws/DankAttn/blob/main/docs/support.md).
+        An experiment or contribution can be useful without adding a pack to routine testing.
+  - type: textarea
+    id: what
+    attributes:
+      label: What are you proposing?
+      description: The model architecture, quantization format, or feature
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why is it useful?
+      description: Which workload or Mac benefits? For a model or pack, what could it replace or what would it add?
+    validations:
+      required: true
+  - type: textarea
+    id: layout
+    attributes:
+      label: How does it stay self-contained?
+      description: New files and directories, and any shared files it touches (see CONTRIBUTING.md, "Architecture & Modularity")
+      value: |
+        - New files / directories:
+        - Shared files touched (if any):
+    validations:
+      required: true
+  - type: textarea
+    id: verify
+    attributes:
+      label: How will you verify it?
+      description: What small test would catch wrong output? Include any extra weights, hardware or recurring test time it needs.
+      value: |
+        - Mac:
+        - Reference implementation:
+    validations:
+      required: true

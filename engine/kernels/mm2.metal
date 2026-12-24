@@ -37,6 +37,9 @@ typedef bfloat4 act4_t;
 #elif WBITS == 3
 #define WLOAD uint
 #define WV 3            // uint per lane per k-step (12 B = 8 B lo2 + 4 B hi1)
+#elif WBITS == 5
+#define WLOAD uint
+#define WV 5            // uint per lane per k-step (20 B = 16 B lo4 + 4 B hi1)
 #elif WBITS == 6
 #define WLOAD uint2
 #define WV 3            // uint2 per lane per k-step (24 B = 16 B lo4 + 8 B hi2)
@@ -190,26 +193,16 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
 #pragma clang loop unroll(full)
   for (int j = 0; j < 4; j++) {
     const uint x = w4[j];
-#ifdef EXPERT_ROWS
-    // Four low nibbles, then four high nibbles. All codes are exact
-    // integers in [-8,7] in either activation type. Avoid 16 LUT reads.
+    // FP16-pipe bit-trick (apple10-nax-lane-quad-weight-repack-fp16-pipe-register-gemm):
+    // 0x6400 | q = 1024.0h + q; subtracting 1032.0h yields exact [-8, 7] in 2x-width FP16 pipe
+    // with zero int->float ALU conversions and zero W4_LUT256_BF constant-cache traffic.
     const uchar4 bytes = as_type<uchar4>(x);
-    const int4 lo = int4(bytes & uchar4(15)) - 8;
-    const int4 hi = int4(bytes >> 4) - 8;
+    const half4 lo = as_type<half4>(ushort4(bytes & uchar4(15u)) | ushort4(0x6400u)) - half4(1032.0h);
+    const half4 hi = as_type<half4>(ushort4(bytes >> 4) | ushort4(0x6400u)) - half4(1032.0h);
     for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = act_t(float(lo[i]));
-      out[8 * j + 4 + i] = act_t(float(hi[i]));
+      out[8 * j + i] = act_t(lo[i]);
+      out[8 * j + 4 + i] = act_t(hi[i]);
     }
-#else
-    const act2_t b0 = W4_LUT256_BF[x & 255u];
-    const act2_t b1 = W4_LUT256_BF[(x >> 8) & 255u];
-    const act2_t b2 = W4_LUT256_BF[(x >> 16) & 255u];
-    const act2_t b3 = W4_LUT256_BF[x >> 24];
-    out[8 * j + 0] = b0.x; out[8 * j + 4] = b0.y;
-    out[8 * j + 1] = b1.x; out[8 * j + 5] = b1.y;
-    out[8 * j + 2] = b2.x; out[8 * j + 6] = b2.y;
-    out[8 * j + 3] = b3.x; out[8 * j + 7] = b3.y;
-#endif
   }
 #elif WBITS == 41
   const uint w4[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
@@ -242,17 +235,36 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
       out[8 * j + 4 + i] = act_t(E2M1_LUT[(w4[j] >> (8 * i + 4)) & 15u] * s_hi);
     }
   }
+#elif WBITS == 5
+  const uint h1 = v[4];
+#pragma clang loop unroll(full)
+  for (int j = 0; j < 4; j++) {
+    const uint hw = (h1 >> (8 * j)) & 255u;
+    const uchar4 bytes = as_type<uchar4>(v[j]);
+    const ushort4 hi_lo = ushort4(hw & 1u, (hw >> 1) & 1u, (hw >> 2) & 1u, (hw >> 3) & 1u) << 4;
+    const ushort4 hi_hi = ushort4((hw >> 4) & 1u, (hw >> 5) & 1u, (hw >> 6) & 1u, (hw >> 7) & 1u) << 4;
+    const half4 lo = as_type<half4>((ushort4(bytes & uchar4(15u)) | hi_lo) | ushort4(0x6400u)) - half4(1040.0h);
+    const half4 hi = as_type<half4>((ushort4(bytes >> 4) | hi_hi) | ushort4(0x6400u)) - half4(1040.0h);
+    out[8 * j + 0] = act_t(lo.x); out[8 * j + 1] = act_t(lo.y);
+    out[8 * j + 2] = act_t(lo.z); out[8 * j + 3] = act_t(lo.w);
+    out[8 * j + 4] = act_t(hi.x); out[8 * j + 5] = act_t(hi.y);
+    out[8 * j + 6] = act_t(hi.z); out[8 * j + 7] = act_t(hi.w);
+  }
 #elif WBITS == 6
   const uint w4[4] = {v[0].x, v[0].y, v[1].x, v[1].y};
   const uint h2[2] = {v[2].x, v[2].y};
 #pragma clang loop unroll(full)
   for (int j = 0; j < 4; j++) {
     const uint hw = h2[j >> 1] >> (16 * (j & 1));
-#pragma clang loop unroll(full)
-    for (int i = 0; i < 4; i++) {
-      out[8 * j + i] = act_t(float(int(((w4[j] >> (8 * i)) & 15u) | (((hw >> (2 * i)) & 3u) << 4)) - 32));
-      out[8 * j + 4 + i] = act_t(float(int(((w4[j] >> (8 * i + 4)) & 15u) | (((hw >> (2 * i + 8)) & 3u) << 4)) - 32));
-    }
+    const uchar4 bytes = as_type<uchar4>(w4[j]);
+    const ushort4 hi_lo = ushort4(hw & 3u, (hw >> 2) & 3u, (hw >> 4) & 3u, (hw >> 6) & 3u) << 4;
+    const ushort4 hi_hi = ushort4((hw >> 8) & 3u, (hw >> 10) & 3u, (hw >> 12) & 3u, (hw >> 14) & 3u) << 4;
+    const half4 lo = as_type<half4>((ushort4(bytes & uchar4(15u)) | hi_lo) | ushort4(0x6400u)) - half4(1056.0h);
+    const half4 hi = as_type<half4>((ushort4(bytes >> 4) | hi_hi) | ushort4(0x6400u)) - half4(1056.0h);
+    out[8 * j + 0] = act_t(lo.x); out[8 * j + 1] = act_t(lo.y);
+    out[8 * j + 2] = act_t(lo.z); out[8 * j + 3] = act_t(lo.w);
+    out[8 * j + 4] = act_t(hi.x); out[8 * j + 5] = act_t(hi.y);
+    out[8 * j + 6] = act_t(hi.z); out[8 * j + 7] = act_t(hi.w);
   }
 #elif WBITS == 16
 #pragma clang loop unroll(full)
@@ -273,9 +285,9 @@ static inline void unpack_w(thread const WLOAD* v, thread Dst& out,
   const uint w8[8] = {v[0].x, v[0].y, v[0].z, v[0].w, v[1].x, v[1].y, v[1].z, v[1].w};
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) {
-    const float4 f4 = float4(as_type<char4>(w8[j]));
-    out[4 * j + 0] = act_t(f4.x); out[4 * j + 1] = act_t(f4.y);
-    out[4 * j + 2] = act_t(f4.z); out[4 * j + 3] = act_t(f4.w);
+    const half4 h4 = half4(as_type<char4>(w8[j]));
+    out[4 * j + 0] = act_t(h4.x); out[4 * j + 1] = act_t(h4.y);
+    out[4 * j + 2] = act_t(h4.z); out[4 * j + 3] = act_t(h4.w);
   }
 #endif
 }
@@ -545,7 +557,10 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
       float s8x[8];
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
-        for (int q4 = 0; q4 < 4; q4++) { s8x[q4] = float(sp[n0 + q4]); s8x[4 + q4] = float(sp[n0 + 16 + q4]); }
+        const float4 s0 = float4(*(const device half4*)(sp + n0));
+        const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
+        s8x[0] = s0.x; s8x[1] = s0.y; s8x[2] = s0.z; s8x[3] = s0.w;
+        s8x[4] = s1.x; s8x[5] = s1.y; s8x[6] = s1.z; s8x[7] = s1.w;
       }
 #endif
 #endif
@@ -577,8 +592,9 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
         const thread float* s8 = s8x;
 #else
         const device half* sp = Sp + (ks / KPG) * 32;
-        float s8[8];
-        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
+        const float4 s0 = float4(*(const device half4*)(sp + n0));
+        const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
+        const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
 #endif
         for (int i = 0; i < 16; i++) {
 #if (defined(EXPERT_ROWS) && EXPERT_ROWS == 8) || (defined(VERIFY_ROWS) && VERIFY_ROWS == 8)
@@ -655,6 +671,8 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   // Single-slice, single-split: no threadgroup reduction or barrier needed.
 #if EPI == 2
   epi2_regs(acc[0], nf * 32, rows, 0, l, m0, E0, E1, E2, a);
+#elif EPI == 3
+  epi3_regs(acc[0], nf * 32, rows, 0, n0, m0, E0, a);
 #else
   for (uint r = 0; r < (VERIFY_ROWS == 8 ? 1 : 2); r++) {
     const uint m = m0 + 8 * r;
@@ -688,13 +706,30 @@ kernel void mm2(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
           paired[8 * h + 4 * r + j] += red[((sg + i) * rows + m) * 32 + n0 + 16 * h + j];
   }
   epi2_regs(paired, nf * 32, rows, 0, l, m0, E0, E1, E2, a);
+#elif EPI == 3
+  if (sl != 0) return;
+  float paired[16] = {};
+  for (uint r = 0; r < (VERIFY_ROWS == 8 ? 1 : 2); r++) {
+    const uint m = m0 + 8 * r;
+    if (m >= rows) continue;
+    for (uint i = 0; i < slices; i++)
+      for (uint h = 0; h < 2; h++)
+        for (uint j = 0; j < 4; j++)
+          paired[8 * h + 4 * r + j] += red[((sg + i) * rows + m) * 32 + n0 + 16 * h + j];
+  }
+  epi3_regs(paired, nf * 32, rows, 0, n0, m0, E0, a);
 #else
   const uint n = nf * 32 + l;
 #if ONE_SP == 1
   for (uint m = sl; m < rows; m += slices) {
     float s = 0.0f;
     for (uint i = 0; i < slices; i++) s += red[((sg - sl + i) * rows + m) * 32 + l];
+#if EPI == 1
+    if (n < a.R) E0[frag_off(m, n, a.R)] = act_t(xsilu(s / a.xdiv));
+    else Y[m * a.N + n] = s;
+#else
     Y[m * a.N + n] = s;
+#endif
   }
 #else
   // Both split shapes have one fragment per TG. Keep the single publishing
@@ -1049,7 +1084,7 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
   for (int i = 0; i < 16; i++) { acc0[i] = 0.0f; acc1[i] = 0.0f; c0[i] = 0; c1[i] = 0; }
   for (uint kc = 0; kc < KS; kc += KC) {
     const uint nch = min(KC, KS - kc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kc > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (uf == 0 || has1) {
       for (uint ku = uk; ku < nch; ku += 4u) {
         WLOAD v[WV];
@@ -1063,8 +1098,8 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
           const uint x = w4[j];
-          Wt[uf][ku][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
-          Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
+          Wt[uf][ku][2 * j + 0][l] = as_type<char4>(x & 0x0F0F0F0Fu) - char4(8);
+          Wt[uf][ku][2 * j + 1][l] = as_type<char4>((x >> 4) & 0x0F0F0F0Fu) - char4(8);
         }
 #endif
       }
@@ -1415,8 +1450,9 @@ kernel void mmp(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
 #else
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
-        float s8[8];
-        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
+        const float4 s0 = float4(*(const device half4*)(sp + n0));
+        const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
+        const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
         for (int i = 0; i < 16; i++) { acc[i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[i]); c[i] = 0.0f; }
       }
 #endif
@@ -1735,7 +1771,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   for (int i = 0; i < 16; i++) { acc0[i] = 0.0f; acc1[i] = 0.0f; c0[i] = 0; c1[i] = 0; }
   for (uint kc = 0; kc < KS; kc += KC) {
     const uint nch = min(KC, KS - kc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kc > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (uf == 0 || has1) {
       for (uint ku = uk; ku < nch; ku += (CH / 2)) {
         WLOAD v[WV];
@@ -1749,8 +1785,8 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; j++) {
           const uint x = w4[j];
-          Wt[uf][ku][2 * j + 0][l] = char4(int(x & 15u) - 8, int((x >> 8) & 15u) - 8, int((x >> 16) & 15u) - 8, int((x >> 24) & 15u) - 8);
-          Wt[uf][ku][2 * j + 1][l] = char4(int((x >> 4) & 15u) - 8, int((x >> 12) & 15u) - 8, int((x >> 20) & 15u) - 8, int((x >> 28) & 15u) - 8);
+          Wt[uf][ku][2 * j + 0][l] = as_type<char4>(x & 0x0F0F0F0Fu) - char4(8);
+          Wt[uf][ku][2 * j + 1][l] = as_type<char4>((x >> 4) & 0x0F0F0F0Fu) - char4(8);
         }
 #endif
       }
@@ -1894,7 +1930,7 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
   for (int i = 0; i < 16; i++) { acc0[i] = 0.0f; acc1[i] = 0.0f; c0[i] = 0.0f; c1[i] = 0.0f; }
   for (uint kc = 0; kc < KS; kc += KC) {
     const uint nch = min(KC, KS - kc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (kc > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (uk < nch && (uf == 0 || has1)) {
       WLOAD v[WV];
       for (int q = 0; q < WV; q++) v[q] = Wpu[size_t(kc + uk) * 32 * WV + q];
@@ -2099,8 +2135,9 @@ kernel void mmpg(device const WLOAD* W [[buffer(0)]], device const half* S [[buf
 #else
       if ((ks + 1) % KPG == 0) {
         const device half* sp = Sp + (ks / KPG) * 32;
-        float s8[8];
-        for (int q4 = 0; q4 < 4; q4++) { s8[q4] = float(sp[n0 + q4]); s8[4 + q4] = float(sp[n0 + 16 + q4]); }
+        const float4 s0 = float4(*(const device half4*)(sp + n0));
+        const float4 s1 = float4(*(const device half4*)(sp + n0 + 16));
+        const float s8[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
         for (int i = 0; i < 16; i++) { acc[i] = fma(c[i], s8[(i & 3) + 4 * (i >> 3)], acc[i]); c[i] = 0.0f; }
       }
 #endif
@@ -2320,10 +2357,10 @@ kernel void mm1(device const WLOAD* W [[buffer(0)]], device const half* S [[buff
     uint4 v0 = Wp[size_t(ks0) * 32u];
     const uint ks_end = ks0 + gper * KPG;
     auto dec4_lo = [](uint w) -> float4 {
-      return float4(int(w & 15u) - 8, int((w >> 8) & 15u) - 8, int((w >> 16) & 15u) - 8, int((w >> 24) & 15u) - 8);
+      return float4(as_type<char4>(w & 0x0F0F0F0Fu) - char4(8));
     };
     auto dec4_hi = [](uint w) -> float4 {
-      return float4(int((w >> 4) & 15u) - 8, int((w >> 12) & 15u) - 8, int((w >> 20) & 15u) - 8, int((w >> 28) & 15u) - 8);
+      return float4(as_type<char4>((w >> 4) & 0x0F0F0F0Fu) - char4(8));
     };
     for (uint g = 0; g < gper; g++) {
       float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
@@ -2685,10 +2722,10 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
     uint4 v0 = Wp[size_t(ks0) * 32u];
     const uint ks_end = ks0 + gper * KPG;
     auto dec4_lo = [](uint w) -> float4 {
-      return float4(int(w & 15u) - 8, int((w >> 8) & 15u) - 8, int((w >> 16) & 15u) - 8, int((w >> 24) & 15u) - 8);
+      return float4(as_type<char4>(w & 0x0F0F0F0Fu) - char4(8));
     };
     auto dec4_hi = [](uint w) -> float4 {
-      return float4(int((w >> 4) & 15u) - 8, int((w >> 12) & 15u) - 8, int((w >> 20) & 15u) - 8, int((w >> 28) & 15u) - 8);
+      return float4(as_type<char4>((w >> 4) & 0x0F0F0F0Fu) - char4(8));
     };
     for (uint g = 0; g < gper; g++) {
       float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
@@ -2774,7 +2811,12 @@ kernel void mm_sm(device const WLOAD* W [[buffer(0)]], device const half* S [[bu
     else Y[size_t(r) * a.N + col] = val;
   } else if (eff_epi == 2) {
     const uint s_idx = l >> 3, j_idx = l & 7u, c_out = nf * 8u + j_idx, W_hc = a.H * a.HC;
+#if defined(HN_BF16) && HN_BF16 == 1
+    const device bfloat* hn16 = (const device bfloat*)e1;
+    float term = esigm(val) * float(hn16[size_t(r) * W_hc + size_t(s_idx) * a.H + c_out]);
+#else
     float term = esigm(val) * e1[size_t(r) * W_hc + size_t(s_idx) * a.H + c_out];
+#endif
     term += simd_shuffle_xor(term, 8);
     term += simd_shuffle_xor(term, 16);
     if (s_idx == 0u) {

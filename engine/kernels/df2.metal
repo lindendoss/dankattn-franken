@@ -765,7 +765,10 @@ kernel void df2_topk16_p1(device const float* logits [[buffer(0)]],
   const uint stride = a.n_blk * 256u;
 #ifdef DF2_SIMD_TOPK
 #ifdef DF2_SUB_MERGE
-  constexpr uint slots = 8u;  // 16 blocks x 256 threads x 8 logits
+#ifndef DF2_SUB_SLOTS
+#define DF2_SUB_SLOTS 8u
+#endif
+  constexpr uint slots = DF2_SUB_SLOTS;  // 16 blocks x 256 threads x slots logits (32768 or 65536)
 #else
   constexpr uint slots = 16u;
 #endif
